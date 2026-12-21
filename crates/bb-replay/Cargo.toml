@@ -8,8 +8,10 @@ description = "Replays a recording through a stand-in for the game's GameTelemet
 
 [dependencies]
 bb-format.workspace = true
+sc-telemetry-client.workspace = true
 sc-telemetry-proto.workspace = true
 bytes.workspace = true
+prost.workspace = true
 http.workspace = true
 serde.workspace = true
 thiserror.workspace = true

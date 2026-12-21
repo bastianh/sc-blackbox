@@ -286,11 +286,18 @@ impl Inner {
         self.counters.streams_opened.fetch_add(1, Ordering::Relaxed);
         let guard = ClientGuard::new(Arc::clone(&self.counters));
         let counters = Arc::clone(&self.counters);
+        let mut first = true;
         let stream = BroadcastStream::new(self.bus.subscribe()).filter_map(move |item| {
             let _ = &guard; // The stream owns the guard: the client count drops with it.
             match item {
-                Ok(bytes) => {
+                Ok(emitted) => {
                     counters.frames_sent.fetch_add(1, Ordering::Relaxed);
+                    // A client that just joined gets the state it missed, once.
+                    let bytes = if std::mem::take(&mut first) {
+                        emitted.primed
+                    } else {
+                        emitted.bytes
+                    };
                     Some(Ok(bytes))
                 }
                 // A slow client skips frames, as it would with the game.

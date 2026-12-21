@@ -87,16 +87,29 @@ WAL mode and one transaction per chunk, so a crash loses at most the last second
   schema v1 doesn't know.
 
 ### M1 record and play
-- Passphrase in the OS keychain.
-- Seek priming: the first frame after a seek or loop carries the last known contract details.
-- Header rewriting: `sequence` keeps rising across seek and loop (the game's never goes back,
-  so a client may read a drop as a game restart), in steps like the recording's. While paused,
-  repeat the frame with a rising sequence and game time, like a game where nothing changes.
-  Optional time shift of `game_time_unix_ms`, `ends_at_unix_ms` and universe time to "now".
-- Timing modes: as recorded, fixed interval, as fast as possible.
-- Timeline v1: lanes for sub-frame presence, game state and events, uPlot charts of pinned fields.
-- Frame inspector: raw tree, catalog-formatted values, diff against the previous frame.
-- Lazy chunk loading for long recordings.
+- [x] Passphrase in the OS keychain (`keyring` 4: Windows Credential Manager, macOS Keychain,
+  Secret Service). Never written to a file and never sent back to the UI.
+- [x] Priming: the first frame a client gets, and the first after a seek, jump or loop, carries
+  the last known contract details (`ActorContract.details` comes only when the revision changes).
+  Stepping one frame forward doesn't count as a jump. `bb play --no-prime` turns it off.
+- [x] Header rewriting (default `continuous`): `sequence` keeps rising across seek, loop and
+  pause, by the recording's own step between consecutive frames and by the median step across a
+  jump. Only the header is replaced; every other byte stays as recorded, unknown fields included.
+  `original` sends the recorded bytes; `now` also sets `game_time_unix_ms` to the current time.
+- [ ] Shift `ends_at_unix_ms` and universe time along with game time in `now` mode.
+- [x] Timing modes: as recorded, or a fixed interval (`bb play --timing 50`). The clock counts
+  from its last deadline, so Windows timer overshoot doesn't slow playback.
+- [ ] "As fast as possible" timing (a 1 ms interval comes close).
+- [x] Timeline v1: state lanes (game state, menu, game mode, vehicle, location), presence lanes
+  (vehicle, weapons, turret, actor, force feedback, debug info, contract), events and markers.
+  Click or drag to seek.
+- [x] uPlot charts of pinned catalog fields, values in display units, min/max downsampling to
+  2,000 points, playhead, click to seek. Pins persist between sessions.
+- [x] Frame inspector: catalog values as the Viewer formats them, the JSON tree (from the SDK's
+  `.proto` files via prost-reflect), both with changes from the previous frame marked.
+- [x] `bb frame <file> [index] [--catalog | --overview]`, and `sc-blackbox <file>.bbrec` opens a file.
+- Lazy chunk loading: deferred. Real data costs about 22 MB per hour in memory, so a whole
+  recording fits for now.
 
 ### M2 fake game
 - Fault injection: disconnect, end stream, stall, drop frames, jitter, corrupt frame,

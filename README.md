@@ -58,7 +58,16 @@ the default `127.0.0.1:2942` makes the replay a drop-in for it:
 bb play session.bbrec --addr 127.0.0.1:2950 --passphrase test --loop
 ```
 
-Other commands: `bb info`, `bb import <capture.pb> -o x.bbrec`, `bb export x.bbrec -o capture.pb`.
+By default the replay keeps `FrameHeader.sequence` rising across seeks, loops and pauses, like
+the game's, and hands clients that join mid-recording the contract details they missed. Only
+the header changes; every other byte is as recorded. `--header original --no-prime` sends the
+recorded bytes unchanged; `--timing 50` sends a frame every 50 ms instead of as recorded.
+
+Other commands: `bb info [--frames]`, `bb frame x.bbrec 100 [--catalog | --overview]`,
+`bb import <capture.pb> -o x.bbrec`, `bb export x.bbrec -o capture.pb`.
+
+The SDK's `.proto` files are read at build time from `../starcitizen-sdk`; set
+`SC_TELEMETRY_PROTO_DIR` to point elsewhere.
 
 No session yet? `cargo run -p bb-format --example sample -- sample.bbrec` writes a 30-second
 synthetic recording.

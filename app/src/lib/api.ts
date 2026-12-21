@@ -7,6 +7,41 @@ export interface MarkerInfo {
   detail: string;
 }
 
+export interface Span {
+  t_start_us: number;
+  t_end_us: number;
+  label: string;
+}
+
+export interface Lane {
+  name: string;
+  kind: "presence" | "state";
+  spans: Span[];
+}
+
+export interface EventMark {
+  t_us: number;
+  index: number;
+  kind: string;
+}
+
+export interface FieldInfo {
+  id: string;
+  label: string;
+  long_label: string | null;
+  unit: string | null;
+  continuous: boolean;
+  samples: number;
+  varies: boolean;
+}
+
+export interface Overview {
+  duration_us: number;
+  lanes: Lane[];
+  events: EventMark[];
+  fields: FieldInfo[];
+}
+
 export interface RecordingInfo {
   path: string;
   frames: number;
@@ -14,7 +49,37 @@ export interface RecordingInfo {
   meta: Record<string, string>;
   markers: MarkerInfo[];
   actions: number;
+  overview: Overview;
 }
+
+export interface Reading {
+  id: string;
+  label: string;
+  long_label: string | null;
+  text: string;
+  number: number | null;
+}
+
+export interface FrameDetail {
+  index: number;
+  t_us: number;
+  sequence: number;
+  game_time_unix_ms: number;
+  size: number;
+  json: unknown;
+  previous: unknown;
+  readings: Reading[];
+  previous_readings: Reading[];
+  error: string | null;
+}
+
+export interface Series {
+  t: number[];
+  columns: (number | null)[][];
+}
+
+export type Timing = { kind: "recorded" } | { kind: "fixedMs"; value: number };
+export type HeaderMode = "original" | "continuous" | "continuousNow";
 
 export interface PlayState {
   index: number;
@@ -24,7 +89,12 @@ export interface PlayState {
   playing: boolean;
   speed: number;
   looping: boolean;
+  timing: Timing;
+  header_mode: HeaderMode;
+  prime: boolean;
+  primable_frames: number;
   frames_sent: number;
+  sent_sequence: number;
 }
 
 export interface TriggerCall {
@@ -76,17 +146,26 @@ export type Transport =
   | { kind: "seekTime"; value: number }
   | { kind: "step"; value: number }
   | { kind: "speed"; value: number }
-  | { kind: "loop"; value: boolean };
+  | { kind: "loop"; value: boolean }
+  | { kind: "timing"; value: Timing }
+  | { kind: "headerMode"; value: HeaderMode }
+  | { kind: "prime"; value: boolean };
 
 export const api = {
   openRecording: (path: string) => invoke<RecordingInfo>("open_recording", { path }),
+  startupFile: () => invoke<string | null>("startup_file"),
+  frameDetail: (index: number) => invoke<FrameDetail>("frame_detail", { index }),
+  series: (ids: string[], maxPoints: number) => invoke<Series>("series", { ids, maxPoints }),
   transport: (command: Transport) => invoke<void>("transport", { command }),
   serverStart: (addr: string, passphrase: string | null) =>
     invoke<ServerStats>("server_start", { addr, passphrase }),
   serverStop: () => invoke<void>("server_stop"),
+  passphraseSaved: () => invoke<boolean>("passphrase_saved"),
+  passphraseForget: () => invoke<void>("passphrase_forget"),
   recordStart: (args: {
     addr: string;
-    passphrase: string;
+    passphrase: string | null;
+    remember: boolean;
     path: string;
     gameVersion: string | null;
     note: string | null;

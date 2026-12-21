@@ -1,0 +1,23 @@
+[package]
+name = "bb-inspect"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "Reads recorded frames for display: JSON trees, catalog readings, timeline lanes and series."
+
+[dependencies]
+bb-format.workspace = true
+sc-field-catalog.workspace = true
+sc-telemetry-proto.workspace = true
+prost.workspace = true
+prost-reflect.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[build-dependencies]
+prost-build.workspace = true
+
+[dev-dependencies]
+bytes.workspace = true
+sc-telemetry-mock.workspace = true

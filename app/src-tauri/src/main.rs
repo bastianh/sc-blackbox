@@ -1,11 +1,16 @@
 // No console window in release builds on Windows.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod passphrase;
+
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
-use bb_format::{Meta, Recording, Summary, Writer};
+use bb_format::{Frame, Meta, Recording, Summary, Writer};
+use bb_inspect::{Overview, Reading, Series};
 use bb_record::{record, RecordError, RecordOptions, RecordStats};
-use bb_replay::{Bus, Command, PlayState, Player, ReplayServer, ServerOptions, ServerStats};
+use bb_replay::{
+    Bus, Command, HeaderMode, PlayState, Player, ReplayServer, ServerOptions, ServerStats, Timing,
+};
 use prost::Message;
 use sc_telemetry_client::Passphrase;
 use sc_telemetry_proto::v1::ListTriggerableActionsResponse;
@@ -30,6 +35,7 @@ struct AppState {
 
 struct Loaded {
     player: Player,
+    frames: Arc<Vec<Frame>>,
     actions: ListTriggerableActionsResponse,
 }
 
@@ -38,6 +44,21 @@ struct ActiveRecording {
     stop: CancellationToken,
     stats: watch::Receiver<RecordStats>,
     task: JoinHandle<Result<Summary, RecordError>>,
+}
+
+/// Runs blocking work (SQLite, decoding every frame) off the async runtime.
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> CmdResult<T> {
+    tokio::task::spawn_blocking(work).await.map_err(|e| e.to_string())
+}
+
+async fn loaded_frames(state: &AppState) -> CmdResult<Arc<Vec<Frame>>> {
+    state
+        .loaded
+        .lock()
+        .await
+        .as_ref()
+        .map(|l| Arc::clone(&l.frames))
+        .ok_or_else(|| "Open a recording first.".to_owned())
 }
 
 #[derive(Serialize)]
@@ -55,15 +76,19 @@ struct RecordingInfo {
     meta: BTreeMap<String, String>,
     markers: Vec<MarkerInfo>,
     actions: usize,
+    overview: Overview,
 }
 
 #[tauri::command]
 async fn open_recording(state: State<'_, AppState>, path: String) -> CmdResult<RecordingInfo> {
     let file = PathBuf::from(&path);
-    let rec = tokio::task::spawn_blocking(move || Recording::open(file))
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| format!("Couldn't open {path}: {e}"))?;
+    let (rec, overview) = blocking(move || {
+        let rec = Recording::open(file)?;
+        let overview = Overview::build(&rec.frames);
+        Ok::<_, bb_format::FormatError>((rec, overview))
+    })
+    .await?
+    .map_err(|e| format!("Couldn't open {path}: {e}"))?;
     if rec.frames.is_empty() {
         return Err(format!("{path} holds no frames."));
     }
@@ -90,11 +115,80 @@ async fn open_recording(state: State<'_, AppState>, path: String) -> CmdResult<R
             })
             .collect(),
         actions: actions.actions.len(),
+        overview,
     };
 
-    let player = Player::spawn(Arc::new(rec.frames), state.bus.clone());
-    *state.loaded.lock().await = Some(Loaded { player, actions });
+    let frames = Arc::new(rec.frames);
+    let player = Player::spawn(Arc::clone(&frames), state.bus.clone());
+    *state.loaded.lock().await = Some(Loaded {
+        player,
+        frames,
+        actions,
+    });
     Ok(info)
+}
+
+/// A recording named on the command line (`sc-blackbox session.bbrec`), to open at start.
+#[tauri::command]
+fn startup_file() -> Option<String> {
+    std::env::args()
+        .skip(1)
+        .find(|a| !a.starts_with('-') && a.ends_with(".bbrec"))
+}
+
+#[derive(Serialize)]
+struct FrameDetail {
+    index: usize,
+    t_us: u64,
+    sequence: u64,
+    game_time_unix_ms: i64,
+    size: usize,
+    json: Option<serde_json::Value>,
+    /// The previous frame's JSON, for a diff.
+    previous: Option<serde_json::Value>,
+    readings: Vec<Reading>,
+    previous_readings: Vec<Reading>,
+    error: Option<String>,
+}
+
+#[tauri::command]
+async fn frame_detail(state: State<'_, AppState>, index: usize) -> CmdResult<FrameDetail> {
+    let frames = loaded_frames(&state).await?;
+    blocking(move || {
+        let frame = frames.get(index).ok_or("No such frame.")?;
+        let (json, error) = match bb_inspect::frame_json(&frame.bytes) {
+            Ok(json) => (Some(json), None),
+            Err(e) => (None, Some(e)),
+        };
+        let previous_frame = index.checked_sub(1).and_then(|i| frames.get(i));
+        let previous = previous_frame.and_then(|f| bb_inspect::frame_json(&f.bytes).ok());
+        let readings_of = |f: &Frame| {
+            bb_inspect::decode(&f.bytes)
+                .map(|m| bb_inspect::readings(&m))
+                .unwrap_or_default()
+        };
+        let readings = readings_of(frame);
+        let previous_readings = previous_frame.map(readings_of).unwrap_or_default();
+        Ok(FrameDetail {
+            index,
+            t_us: frame.t_us,
+            sequence: frame.sequence,
+            game_time_unix_ms: frame.game_time_unix_ms,
+            size: frame.bytes.len(),
+            json,
+            previous,
+            readings,
+            previous_readings,
+            error,
+        })
+    })
+    .await?
+}
+
+#[tauri::command]
+async fn series(state: State<'_, AppState>, ids: Vec<String>, max_points: usize) -> CmdResult<Series> {
+    let frames = loaded_frames(&state).await?;
+    blocking(move || bb_inspect::series(&frames, &ids, max_points)).await
 }
 
 #[derive(Deserialize)]
@@ -107,6 +201,9 @@ enum Transport {
     Step(i64),
     Speed(f64),
     Loop(bool),
+    Timing(Timing),
+    HeaderMode(HeaderMode),
+    Prime(bool),
 }
 
 #[tauri::command]
@@ -121,6 +218,9 @@ async fn transport(state: State<'_, AppState>, command: Transport) -> CmdResult<
         Transport::Step(n) => Command::Step(n),
         Transport::Speed(s) => Command::Speed(s),
         Transport::Loop(l) => Command::Loop(l),
+        Transport::Timing(t) => Command::Timing(t),
+        Transport::HeaderMode(m) => Command::HeaderMode(m),
+        Transport::Prime(p) => Command::Prime(p),
     });
     Ok(())
 }
@@ -167,10 +267,22 @@ async fn server_stop(state: State<'_, AppState>) -> CmdResult<()> {
 }
 
 #[tauri::command]
+async fn passphrase_saved() -> CmdResult<bool> {
+    blocking(|| passphrase::load().map(|p| p.is_some())).await?
+}
+
+#[tauri::command]
+async fn passphrase_forget() -> CmdResult<()> {
+    blocking(passphrase::forget).await?
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn record_start(
     state: State<'_, AppState>,
     addr: String,
-    passphrase: String,
+    passphrase: Option<String>,
+    remember: bool,
     path: String,
     game_version: Option<String>,
     note: Option<String>,
@@ -181,16 +293,24 @@ async fn record_start(
             return Err("A recording is already running.".into());
         }
     }
-    let passphrase = match Passphrase::parse(&passphrase) {
+
+    // A typed passphrase wins; an empty field uses the saved one.
+    let typed = passphrase.filter(|p| !p.trim().is_empty());
+    let text = match &typed {
+        Some(p) => p.clone(),
+        None => blocking(passphrase::load).await??.ok_or(
+            "Enter the passphrase. Copy it from Options > Comms, FOIP, VR & Head Tracking in the game.",
+        )?,
+    };
+    let passphrase = match Passphrase::parse(&text) {
         Ok(Some(p)) => p,
-        Ok(None) => {
-            return Err(
-                "Enter the passphrase. Copy it from Options > Comms, FOIP, VR & Head Tracking in the game."
-                    .into(),
-            )
-        }
+        Ok(None) => return Err("Enter the passphrase.".into()),
         Err(e) => return Err(format!("Check the passphrase: {e}.")),
     };
+    if remember && typed.is_some() {
+        let trimmed = text.trim().to_owned();
+        blocking(move || passphrase::save(&trimmed)).await??;
+    }
 
     let mut meta = Meta::new()
         .with("source", format!("live {addr}"))
@@ -319,9 +439,14 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             open_recording,
+            startup_file,
+            frame_detail,
+            series,
             transport,
             server_start,
             server_stop,
+            passphrase_saved,
+            passphrase_forget,
             record_start,
             record_stop,
             status

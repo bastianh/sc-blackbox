@@ -57,7 +57,7 @@ main {
   flex-direction: column;
   gap: 16px;
   padding: 16px 20px 32px;
-  max-width: 1100px;
+  max-width: 1500px;
 }
 
 .card {
@@ -261,6 +261,46 @@ button.link {
 
 .transport {
   margin-top: 8px;
+}
+
+.output {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  font-size: 13px;
+}
+
+.stats {
+  margin-top: 10px;
+}
+
+.pair,
+.workspace {
+  display: grid;
+  gap: 16px;
+}
+
+.pair {
+  grid-template-columns: repeat(auto-fit, minmax(420px, 1fr));
+}
+
+.workspace {
+  grid-template-columns: minmax(0, 3fr) minmax(340px, 2fr);
+  align-items: start;
+}
+
+@media (max-width: 1000px) {
+  .workspace {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+h2.inline-h {
+  margin: 0;
+}
+
+button.link.inline-link {
+  margin: 0;
 }
 
 .clock {

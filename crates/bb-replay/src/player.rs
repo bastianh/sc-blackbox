@@ -1,25 +1,42 @@
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use bb_format::Frame;
 use bytes::Bytes;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::{
     sync::{broadcast, mpsc, watch},
     task::JoinHandle,
     time::{sleep_until, Instant},
 };
 
-/// While paused, or stopped at the end, the current frame goes out again this often: the game's
-/// default stream interval.
+use crate::{prime::Priming, rewrite};
+
+/// While paused, or stopped at the end, the current frame goes out again this often in
+/// [`Timing::Recorded`]: the game's default stream interval.
 pub const IDLE_INTERVAL: Duration = Duration::from_millis(50);
 
-/// The longest wait between two frames at speed 1. Longer gaps in a recording, such as a
-/// disconnect, play as this.
+/// The longest wait between two frames at speed 1 in [`Timing::Recorded`]. Longer gaps in a
+/// recording, such as a disconnect, play as this.
 pub const MAX_GAP: Duration = Duration::from_secs(1);
+
+/// How far the clock may fall behind before it stops catching up.
+const MAX_CATCH_UP: Duration = Duration::from_millis(100);
+
+/// One frame as it goes to clients.
+#[derive(Clone, Debug)]
+pub struct Emitted {
+    /// What every connected client gets.
+    pub bytes: Bytes,
+    /// What a client that just joined gets instead: `bytes` plus the state it missed.
+    pub primed: Bytes,
+}
 
 /// Carries the frames being played to every client of the server.
 #[derive(Clone, Debug)]
-pub struct Bus(broadcast::Sender<Bytes>);
+pub struct Bus(broadcast::Sender<Emitted>);
 
 impl Bus {
     pub fn new() -> Self {
@@ -27,13 +44,13 @@ impl Bus {
     }
 
     /// A receiver of the frames sent from now on.
-    pub fn subscribe(&self) -> broadcast::Receiver<Bytes> {
+    pub fn subscribe(&self) -> broadcast::Receiver<Emitted> {
         self.0.subscribe()
     }
 
-    fn send(&self, bytes: Bytes) {
+    fn send(&self, emitted: Emitted) {
         // No receivers is not an error: nobody is connected yet.
-        let _ = self.0.send(bytes);
+        let _ = self.0.send(emitted);
     }
 }
 
@@ -43,8 +60,32 @@ impl Default for Bus {
     }
 }
 
-/// The playhead, published after every change and every frame sent.
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+/// When frames go out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "camelCase")]
+pub enum Timing {
+    /// With the recorded gaps between frames (each capped at [`MAX_GAP`]), divided by the speed.
+    Recorded,
+    /// Every this many milliseconds (at least 1), divided by the speed. 50 is the game's default.
+    FixedMs(u32),
+}
+
+/// What the replay does to each frame's header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum HeaderMode {
+    /// Send the recorded bytes. `sequence` jumps back on a seek or a loop, and repeats while
+    /// paused.
+    Original,
+    /// `sequence` keeps rising across seek, loop and pause, in the recording's own steps, as the
+    /// game's never goes back. `game_time_unix_ms` stays as recorded.
+    Continuous,
+    /// Like `Continuous`, and `game_time_unix_ms` is the current time.
+    ContinuousNow,
+}
+
+/// The playhead and settings, published after every change and every frame sent.
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct PlayState {
     pub index: usize,
     pub frame_count: usize,
@@ -53,11 +94,39 @@ pub struct PlayState {
     pub playing: bool,
     pub speed: f64,
     pub looping: bool,
+    pub timing: Timing,
+    pub header_mode: HeaderMode,
+    /// Hand a joining client the contract details it missed.
+    pub prime: bool,
+    /// Frames that would get contract details appended when a client joins at them.
+    pub primable_frames: usize,
     /// Frames sent on the bus since the player started, including idle repeats.
     pub frames_sent: u64,
+    /// The `sequence` of the last frame sent, after rewriting.
+    pub sent_sequence: u64,
 }
 
-/// A change to the playhead.
+impl Default for PlayState {
+    fn default() -> Self {
+        Self {
+            index: 0,
+            frame_count: 0,
+            t_us: 0,
+            duration_us: 0,
+            playing: false,
+            speed: 1.0,
+            looping: false,
+            timing: Timing::Recorded,
+            header_mode: HeaderMode::Continuous,
+            prime: true,
+            primable_frames: 0,
+            frames_sent: 0,
+            sent_sequence: 0,
+        }
+    }
+}
+
+/// A change to the playhead or the settings.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Command {
     Play,
@@ -71,6 +140,9 @@ pub enum Command {
     /// Playback speed, from 0.01 to 100.
     Speed(f64),
     Loop(bool),
+    Timing(Timing),
+    HeaderMode(HeaderMode),
+    Prime(bool),
 }
 
 /// The playback clock of one recording. Dropping it stops the clock.
@@ -81,17 +153,22 @@ pub struct Player {
 }
 
 impl Player {
-    /// Starts a paused clock at frame 0 that sends `frames` on `bus`. Must run in a Tokio runtime.
+    /// Starts a paused clock at frame 0 that sends `frames` on `bus`, with the default settings:
+    /// recorded timing, [`HeaderMode::Continuous`] and priming on. Must run in a Tokio runtime.
     pub fn spawn(frames: Arc<Vec<Frame>>, bus: Bus) -> Self {
         let (commands, rx) = mpsc::unbounded_channel();
         let initial = PlayState {
             frame_count: frames.len(),
             duration_us: frames.last().map_or(0, |f| f.t_us),
-            speed: 1.0,
             ..PlayState::default()
         };
         let (state_tx, state) = watch::channel(initial.clone());
-        let task = tokio::spawn(clock(frames, bus, rx, state_tx, initial));
+        let task = tokio::spawn(async move {
+            let priming = Priming::build(&frames);
+            let mut s = initial;
+            s.primable_frames = priming.primed_frames();
+            Clock::new(frames, priming, bus, state_tx, s).run(rx).await;
+        });
         Self {
             commands,
             state,
@@ -119,101 +196,231 @@ impl Drop for Player {
     }
 }
 
-async fn clock(
+struct Clock {
     frames: Arc<Vec<Frame>>,
+    priming: Priming,
     bus: Bus,
-    mut commands: mpsc::UnboundedReceiver<Command>,
     state_tx: watch::Sender<PlayState>,
-    mut s: PlayState,
-) {
-    if frames.is_empty() {
-        // Nothing to send: keep answering commands so callers never block.
-        while commands.recv().await.is_some() {}
-        return;
+    s: PlayState,
+    /// The typical step of the recording's sequence, used where there is no recorded step.
+    median_step: u64,
+    /// The index of the last frame sent, if any.
+    last_sent: Option<usize>,
+    /// The next frame continues no earlier one: a client should get it primed.
+    discontinuity: bool,
+}
+
+impl Clock {
+    fn new(
+        frames: Arc<Vec<Frame>>,
+        priming: Priming,
+        bus: Bus,
+        state_tx: watch::Sender<PlayState>,
+        s: PlayState,
+    ) -> Self {
+        let mut steps: Vec<u64> = frames
+            .windows(2)
+            .filter(|w| w[0].sequence != 0 && w[1].sequence > w[0].sequence)
+            .map(|w| w[1].sequence - w[0].sequence)
+            .collect();
+        steps.sort_unstable();
+        let median_step = steps.get(steps.len() / 2).copied().unwrap_or(1).max(1);
+        Self {
+            frames,
+            priming,
+            bus,
+            state_tx,
+            s,
+            median_step,
+            last_sent: None,
+            discontinuity: true,
+        }
     }
-    let last = frames.len() - 1;
-    // Whether frames[s.index] went out since the playhead last moved.
-    let mut sent_current = false;
-    let mut deadline = Instant::now();
 
-    let gap = |index: usize, speed: f64| -> Duration {
-        let next = if index < last { index + 1 } else { index };
-        let us = frames[next].t_us.saturating_sub(frames[index].t_us);
-        let real = Duration::from_micros(us).min(MAX_GAP);
-        real.div_f64(speed.max(0.01))
-    };
+    fn last(&self) -> usize {
+        self.frames.len() - 1
+    }
 
-    loop {
-        tokio::select! {
-            _ = sleep_until(deadline) => {
-                if s.playing && sent_current {
-                    if s.index < last {
-                        s.index += 1;
-                    } else if s.looping {
-                        s.index = 0;
-                    } else {
-                        s.playing = false;
-                    }
+    /// The wait after sending frame `index` while playing.
+    fn interval(&self, index: usize) -> Duration {
+        let speed = self.s.speed.max(0.01);
+        match self.s.timing {
+            Timing::FixedMs(ms) => Duration::from_millis(u64::from(ms.max(1))).div_f64(speed),
+            Timing::Recorded => {
+                if index >= self.last() {
+                    // Loop back without waiting out a gap to frame 0.
+                    return IDLE_INTERVAL.div_f64(speed);
                 }
-                bus.send(frames[s.index].bytes.clone());
-                sent_current = true;
-                s.frames_sent += 1;
-                s.t_us = frames[s.index].t_us;
-                // Loop back without waiting out the gap to frame 0.
-                let wait = if !s.playing {
-                    IDLE_INTERVAL
-                } else if s.index == last {
-                    if s.looping { IDLE_INTERVAL.div_f64(s.speed.max(0.01)) } else { IDLE_INTERVAL }
-                } else {
-                    gap(s.index, s.speed)
-                };
-                deadline = Instant::now() + wait;
-                state_tx.send_replace(s.clone());
+                let us = self.frames[index + 1].t_us.saturating_sub(self.frames[index].t_us);
+                Duration::from_micros(us).min(MAX_GAP).div_f64(speed)
             }
-            command = commands.recv() => {
-                let Some(command) = command else { return };
-                match command {
-                    Command::Play => {
-                        if !s.playing {
-                            s.playing = true;
-                            if s.index == last && !s.looping {
-                                s.index = 0;
-                                sent_current = false;
-                                deadline = Instant::now();
-                            } else if sent_current {
-                                deadline = Instant::now() + gap(s.index, s.speed);
-                            }
+        }
+    }
+
+    /// The wait between repeats while paused: the game's cadence, whatever the speed.
+    fn idle(&self) -> Duration {
+        match self.s.timing {
+            Timing::FixedMs(ms) => Duration::from_millis(u64::from(ms.max(1))),
+            Timing::Recorded => IDLE_INTERVAL,
+        }
+    }
+
+    fn emit(&mut self) {
+        let index = self.s.index;
+        let frame = &self.frames[index];
+        let base = match self.s.header_mode {
+            HeaderMode::Original => {
+                self.s.sent_sequence = frame.sequence;
+                frame.bytes.clone()
+            }
+            mode => {
+                let step = match self.last_sent {
+                    Some(prev)
+                        if !self.discontinuity
+                            && index == prev + 1
+                            && self.frames[prev].sequence != 0
+                            && frame.sequence > self.frames[prev].sequence =>
+                    {
+                        frame.sequence - self.frames[prev].sequence
+                    }
+                    _ => self.median_step,
+                };
+                self.s.sent_sequence = if self.s.sent_sequence == 0 {
+                    frame.sequence.max(1)
+                } else {
+                    self.s.sent_sequence + step
+                };
+                let game_time = if mode == HeaderMode::ContinuousNow {
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map_or(0, |d| d.as_millis() as i64)
+                } else {
+                    frame.game_time_unix_ms
+                };
+                rewrite::replace_header(&frame.bytes, self.s.sent_sequence, game_time)
+                    .unwrap_or_else(|| frame.bytes.clone())
+            }
+        };
+        let primed = self
+            .s
+            .prime
+            .then(|| self.priming.contract_at(index))
+            .flatten()
+            .map(|(revision, details)| rewrite::append_contract(&base, *revision, details));
+        let bytes = match (&primed, self.discontinuity) {
+            (Some(primed), true) => primed.clone(),
+            _ => base.clone(),
+        };
+        self.bus.send(Emitted {
+            bytes,
+            primed: primed.unwrap_or(base),
+        });
+        self.last_sent = Some(index);
+        self.discontinuity = false;
+        self.s.frames_sent += 1;
+        self.s.t_us = frame.t_us;
+    }
+
+    fn jump_to(&mut self, index: usize) {
+        let index = index.min(self.last());
+        // Staying put or stepping to the next frame continues the stream; anything else skips
+        // frames a client may need, such as the contract details.
+        let continues = self
+            .last_sent
+            .is_some_and(|prev| index == prev || index == prev + 1);
+        self.discontinuity |= !continues;
+        self.s.index = index;
+    }
+
+    async fn run(mut self, mut commands: mpsc::UnboundedReceiver<Command>) {
+        if self.frames.is_empty() {
+            // Nothing to send: keep answering commands so callers never block.
+            while commands.recv().await.is_some() {}
+            return;
+        }
+        // Whether frames[index] went out since the playhead last moved.
+        let mut sent_current = false;
+        let mut deadline = Instant::now();
+
+        loop {
+            tokio::select! {
+                _ = sleep_until(deadline) => {
+                    if self.s.playing && sent_current {
+                        if self.s.index < self.last() {
+                            self.s.index += 1;
+                        } else if self.s.looping {
+                            self.jump_to(0);
+                        } else {
+                            self.s.playing = false;
                         }
                     }
-                    Command::Pause => {
-                        s.playing = false;
-                        deadline = Instant::now() + IDLE_INTERVAL;
-                    }
-                    Command::Seek(index) => {
-                        s.index = index.min(last);
-                        sent_current = false;
-                        deadline = Instant::now();
-                    }
-                    Command::SeekTime(t_us) => {
-                        s.index = frames.partition_point(|f| f.t_us <= t_us).saturating_sub(1);
-                        sent_current = false;
-                        deadline = Instant::now();
-                    }
-                    Command::Step(delta) => {
-                        s.playing = false;
-                        s.index = (s.index as i64 + delta).clamp(0, last as i64) as usize;
-                        sent_current = false;
-                        deadline = Instant::now();
-                    }
-                    Command::Speed(speed) => {
-                        s.speed = speed.clamp(0.01, 100.0);
-                    }
-                    Command::Loop(looping) => {
-                        s.looping = looping;
-                    }
+                    self.emit();
+                    sent_current = true;
+                    let wait = if self.s.playing { self.interval(self.s.index) } else { self.idle() };
+                    // Count from the deadline, not from now: timers overshoot (by up to 15.6 ms
+                    // on Windows), and the next frame then catches up so the average rate holds.
+                    // After a longer stall, start afresh instead of sending a burst.
+                    let now = Instant::now();
+                    let base = if now.saturating_duration_since(deadline) < MAX_CATCH_UP {
+                        deadline
+                    } else {
+                        now
+                    };
+                    deadline = base + wait;
+                    self.state_tx.send_replace(self.s.clone());
                 }
-                s.t_us = frames[s.index].t_us;
-                state_tx.send_replace(s.clone());
+                command = commands.recv() => {
+                    let Some(command) = command else { return };
+                    match command {
+                        Command::Play => {
+                            if !self.s.playing {
+                                self.s.playing = true;
+                                if self.s.index == self.last() && !self.s.looping {
+                                    self.jump_to(0);
+                                    sent_current = false;
+                                    deadline = Instant::now();
+                                } else if sent_current {
+                                    deadline = Instant::now() + self.interval(self.s.index);
+                                }
+                            }
+                        }
+                        Command::Pause => {
+                            self.s.playing = false;
+                            deadline = Instant::now() + self.idle();
+                        }
+                        Command::Seek(index) => {
+                            self.jump_to(index);
+                            sent_current = false;
+                            deadline = Instant::now();
+                        }
+                        Command::SeekTime(t_us) => {
+                            let index = self.frames.partition_point(|f| f.t_us <= t_us).saturating_sub(1);
+                            self.jump_to(index);
+                            sent_current = false;
+                            deadline = Instant::now();
+                        }
+                        Command::Step(delta) => {
+                            self.s.playing = false;
+                            let index = (self.s.index as i64 + delta).clamp(0, self.last() as i64) as usize;
+                            self.jump_to(index);
+                            sent_current = false;
+                            deadline = Instant::now();
+                        }
+                        Command::Speed(speed) => self.s.speed = speed.clamp(0.01, 100.0),
+                        Command::Loop(looping) => self.s.looping = looping,
+                        Command::Timing(timing) => self.s.timing = timing,
+                        Command::HeaderMode(mode) => {
+                            if mode == HeaderMode::Original || self.s.header_mode == HeaderMode::Original {
+                                // Restart from the recorded sequence of the next frame.
+                                self.s.sent_sequence = 0;
+                            }
+                            self.s.header_mode = mode;
+                        }
+                        Command::Prime(prime) => self.s.prime = prime,
+                    }
+                    self.s.t_us = self.frames[self.s.index].t_us;
+                    self.state_tx.send_replace(self.s.clone());
+                }
             }
         }
     }

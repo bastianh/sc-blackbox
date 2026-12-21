@@ -11,7 +11,7 @@ use std::{
 use anyhow::{bail, Context, Result};
 use bb_format::{capture, Info, Meta, Recording, Writer};
 use bb_record::{record, LinkState, RecordOptions, RecordStats};
-use bb_replay::{Bus, Command, Player, ReplayServer, ServerOptions};
+use bb_replay::{Bus, Command, HeaderMode, Player, ReplayServer, ServerOptions, Timing};
 use clap::{Parser, Subcommand};
 use prost::Message;
 use sc_telemetry_client::Passphrase;
@@ -70,6 +70,18 @@ enum Cmd {
         /// Start paused at the first frame.
         #[arg(long)]
         paused: bool,
+        /// "recorded" for the recorded gaps, or a fixed interval in milliseconds (50 is the
+        /// game's default).
+        #[arg(long, default_value = "recorded")]
+        timing: String,
+        /// "continuous": sequence keeps rising across seek, loop and pause, as the game's does.
+        /// "now": the same, and game time is the current time.
+        /// "original": the recorded bytes, unchanged.
+        #[arg(long, default_value = "continuous")]
+        header: String,
+        /// Don't hand joining clients the contract details they missed.
+        #[arg(long)]
+        no_prime: bool,
     },
     /// Show what a recording holds.
     Info {
@@ -77,6 +89,19 @@ enum Cmd {
         /// Also decode every frame: timing, sequence steps, sub-frame presence, events.
         #[arg(long)]
         frames: bool,
+    },
+    /// Print one frame as JSON, with its catalog readings.
+    Frame {
+        file: PathBuf,
+        /// Frame index, from 0. Negative counts from the end.
+        #[arg(allow_hyphen_values = true, default_value_t = 0)]
+        index: i64,
+        /// Print the catalog readings instead of the JSON.
+        #[arg(long)]
+        catalog: bool,
+        /// Print the timeline overview of the whole recording instead.
+        #[arg(long, conflicts_with = "catalog")]
+        overview: bool,
     },
     /// Convert an SDK capture file (.pb) into a recording.
     Import {
@@ -119,10 +144,40 @@ async fn main() -> Result<()> {
             speed,
             looping,
             paused,
+            timing,
+            header,
+            no_prime,
         } => {
             let passphrase = (!any_passphrase).then_some(passphrase);
-            cmd_play(&file, addr, passphrase, speed, looping, paused).await
+            let timing = match timing.as_str() {
+                "recorded" => Timing::Recorded,
+                ms => Timing::FixedMs(
+                    ms.trim_end_matches("ms")
+                        .parse()
+                        .context("--timing is \"recorded\" or a number of milliseconds")?,
+                ),
+            };
+            let header = match header.as_str() {
+                "continuous" => HeaderMode::Continuous,
+                "now" => HeaderMode::ContinuousNow,
+                "original" => HeaderMode::Original,
+                other => bail!("--header is continuous, now or original, not {other:?}"),
+            };
+            let settings = [
+                Command::Speed(speed),
+                Command::Loop(looping),
+                Command::Timing(timing),
+                Command::HeaderMode(header),
+                Command::Prime(!no_prime),
+            ];
+            cmd_play(&file, addr, passphrase, &settings, paused).await
         }
+        Cmd::Frame {
+            file,
+            index,
+            catalog,
+            overview,
+        } => cmd_frame(&file, index, catalog, overview),
         Cmd::Info { file, frames } => {
             cmd_info(&file)?;
             if frames {
@@ -223,8 +278,7 @@ async fn cmd_play(
     file: &Path,
     addr: String,
     passphrase: Option<String>,
-    speed: f64,
-    looping: bool,
+    settings: &[Command],
     paused: bool,
 ) -> Result<()> {
     let rec = Recording::open(file).with_context(|| format!("opening {}", file.display()))?;
@@ -239,8 +293,9 @@ async fn cmd_play(
 
     let bus = Bus::new();
     let player = Player::spawn(Arc::new(rec.frames), bus.clone());
-    player.send(Command::Speed(speed));
-    player.send(Command::Loop(looping));
+    for command in settings {
+        player.send(*command);
+    }
     if !paused {
         player.send(Command::Play);
     }
@@ -315,6 +370,30 @@ fn cmd_info(file: &Path) -> Result<()> {
     println!("Bookmarks   {}", info.bookmarks);
     for (key, value) in &info.meta.0 {
         println!("meta.{key:<12} {value}");
+    }
+    Ok(())
+}
+
+fn cmd_frame(file: &Path, index: i64, catalog: bool, overview: bool) -> Result<()> {
+    let rec = Recording::open(file)?;
+    if overview {
+        println!("{}", serde_json::to_string_pretty(&bb_inspect::Overview::build(&rec.frames))?);
+        return Ok(());
+    }
+    let len = rec.frames.len() as i64;
+    let i = if index < 0 { len + index } else { index };
+    let frame = usize::try_from(i)
+        .ok()
+        .and_then(|i| rec.frames.get(i))
+        .with_context(|| format!("the recording has frames 0 to {}", len - 1))?;
+    if catalog {
+        let msg = bb_inspect::decode(&frame.bytes).context("the frame doesn't decode")?;
+        for r in bb_inspect::readings(&msg) {
+            println!("{:<24} {:<10} {}", r.id, r.label, r.text);
+        }
+    } else {
+        let json = bb_inspect::frame_json(&frame.bytes).map_err(anyhow::Error::msg)?;
+        println!("{}", serde_json::to_string_pretty(&json)?);
     }
     Ok(())
 }

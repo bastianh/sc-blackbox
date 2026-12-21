@@ -4,6 +4,7 @@ members = [
     "crates/bb-format",
     "crates/bb-record",
     "crates/bb-replay",
+    "crates/bb-inspect",
     "crates/bb-cli",
     "app/src-tauri",
 ]
@@ -18,18 +19,22 @@ publish = false
 bb-format = { path = "crates/bb-format" }
 bb-record = { path = "crates/bb-record" }
 bb-replay = { path = "crates/bb-replay" }
+bb-inspect = { path = "crates/bb-inspect" }
 
 # Star Citizen SDK crates. Path dependencies while developing; before a release, switch to
 # git = "https://github.com/cig-oss/starcitizen-sdk", tag = "sc-<game version>".
 sc-telemetry-proto = { path = "../starcitizen-sdk/crates/sc-telemetry-proto" }
 sc-telemetry-client = { path = "../starcitizen-sdk/crates/sc-telemetry-client" }
 sc-telemetry-mock = { path = "../starcitizen-sdk/crates/sc-telemetry-mock" }
+sc-field-catalog = { path = "../starcitizen-sdk/crates/sc-field-catalog" }
 
 anyhow = "1"
 bytes = "1"
 clap = { version = "4", features = ["derive", "env"] }
 http = "1"
 prost = "0.14"
+prost-build = "0.14"
+prost-reflect = { version = "0.16", features = ["serde"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

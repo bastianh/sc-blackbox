@@ -11,6 +11,7 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 bb-format.workspace = true
+bb-inspect.workspace = true
 bb-record.workspace = true
 bb-replay.workspace = true
 sc-telemetry-client.workspace = true
@@ -20,5 +21,6 @@ serde.workspace = true
 serde_json.workspace = true
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
+keyring = "4"
 tokio.workspace = true
 tokio-util.workspace = true
