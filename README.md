@@ -1,0 +1,81 @@
+# sc-blackbox
+
+Record the telemetry stream of your own Star Citizen game client, then replay it through a
+stand-in for the game's telemetry service. Your telemetry app connects to the replay exactly as
+it connects to the game, so you can develop and test it without running the game.
+
+**Unofficial.** Not affiliated with or endorsed by Cloud Imperium Games. Built on the
+[Star Citizen SDK](https://github.com/cig-oss/starcitizen-sdk) and subject to its Developer
+Terms: free, non-commercial use only. Recordings contain your player data (name, location,
+balance); keep them to yourself unless you remove it.
+
+Status: M0 spike. See [PLAN.md](PLAN.md).
+
+## What works
+
+- **Record** every frame from the game as raw bytes, with receive times. Marks connects,
+  disconnects and sequence gaps. Snapshots the triggerable action list. Reconnects after a failure.
+- **Replay** through `GameTelemetryService` on any address, with the passphrase check, the
+  recorded action list, and a log of `TriggerGameAction` calls (logged only, never sent to a game).
+  Play, pause, seek, step, speed and loop. All clients share one playhead.
+- **Convert** to and from SDK capture files (`sc_telemetry_mock::capture`).
+
+## Layout
+
+| Path | Contents |
+|---|---|
+| `crates/bb-format` | `.bbrec` format: one SQLite file, zstd chunks of raw frames. SDK capture import and export. |
+| `crates/bb-record` | Recorder. |
+| `crates/bb-replay` | Playback clock and replay server. |
+| `crates/bb-cli` | The `bb` command. |
+| `app/` | Tauri 2 + Svelte 5 app. |
+
+The SDK crates are path dependencies on `../starcitizen-sdk`. Clone the SDK next to this repo.
+
+## Prerequisites
+
+Rust 1.88 or later, `protoc` on your `PATH` (the SDK's build script runs it), Node.js 22 or
+later. On Windows, the WebView2 runtime (Windows 10 and 11 usually include it).
+
+## CLI
+
+```
+cargo build -p bb-cli          # builds target/debug/bb(.exe)
+```
+
+Record (the passphrase comes from **Options > Comms, FOIP, VR & Head Tracking** in the game;
+the environment variable keeps it out of your shell history):
+
+```
+$env:SC_TELEMETRY_PASSPHRASE = "<passphrase>"
+bb record -o session.bbrec --game-version 4.x
+```
+
+Replay. While the game runs it holds port 2942, so pick another port; with the game closed,
+the default `127.0.0.1:2942` makes the replay a drop-in for it:
+
+```
+bb play session.bbrec --addr 127.0.0.1:2950 --passphrase test --loop
+```
+
+Other commands: `bb info`, `bb import <capture.pb> -o x.bbrec`, `bb export x.bbrec -o capture.pb`.
+
+No session yet? `cargo run -p bb-format --example sample -- sample.bbrec` writes a 30-second
+synthetic recording.
+
+## App
+
+```
+cd app
+npm install
+npx tauri dev
+```
+
+## Tests
+
+```
+cargo test --workspace
+```
+
+The tests run the recorder against the SDK's `MockServer` and the SDK client against the
+replay server.

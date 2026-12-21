@@ -1,0 +1,19 @@
+[package]
+name = "bb-format"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+description = "The .bbrec recording format: raw telemetry frames with receive times, in one SQLite file."
+
+[dependencies]
+sc-telemetry-proto.workspace = true
+bytes.workspace = true
+prost.workspace = true
+rusqlite.workspace = true
+thiserror.workspace = true
+tonic = { workspace = true, features = ["codegen"] }
+zstd.workspace = true
+
+[dev-dependencies]
+sc-telemetry-mock.workspace = true

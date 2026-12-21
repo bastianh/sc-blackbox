@@ -1,0 +1,9 @@
+/target
+node_modules/
+/app/dist
+/app/src-tauri/gen
+*.bbrec
+*.bbrec-wal
+*.bbrec-shm
+*.pb
+!crates/**/tests/fixtures/*.pb
