@@ -1,5 +1,6 @@
 //! `bb`: record, replay, inspect and convert telemetry recordings without the app.
 
+mod console;
 mod stats;
 
 use std::{
@@ -11,7 +12,9 @@ use std::{
 use anyhow::{bail, Context, Result};
 use bb_format::{capture, Info, Meta, Recording, Writer};
 use bb_record::{record, LinkState, RecordOptions, RecordStats};
-use bb_replay::{Bus, Command, HeaderMode, Player, ReplayServer, ServerOptions, Timing};
+use bb_replay::{
+    ActionMode, Bus, Command, Conditions, HeaderMode, Player, ReplayServer, ServerOptions, Timing,
+};
 use clap::{Parser, Subcommand};
 use prost::Message;
 use sc_telemetry_client::Passphrase;
@@ -50,7 +53,7 @@ enum Cmd {
         #[arg(long)]
         no_reconnect: bool,
     },
-    /// Serve a recording as if it were the game, until Ctrl+C.
+    /// Serve a recording as if it were the game, until Ctrl+C. Type `help` for faults to inject.
     Play {
         file: PathBuf,
         /// Address to listen on. The default stands in for the game.
@@ -65,7 +68,7 @@ enum Cmd {
         #[arg(long, default_value_t = 1.0)]
         speed: f64,
         /// Start again at the end.
-        #[arg(long = "loop")]
+        #[arg(long = "loop", conflicts_with = "until_end")]
         looping: bool,
         /// Start paused at the first frame.
         #[arg(long)]
@@ -82,6 +85,29 @@ enum Cmd {
         /// Don't hand joining clients the contract details they missed.
         #[arg(long)]
         no_prime: bool,
+        /// How TriggerGameAction is answered: "game" (the game's rules), "accept" (always OK),
+        /// or one status for every call, such as "rate-limited" or "filtered".
+        #[arg(long, default_value = "game")]
+        actions: String,
+        /// Lose this share of frames, 0 to 100.
+        #[arg(long, default_value_t = 0.0)]
+        drop: f64,
+        /// Hold frames back by up to this many milliseconds.
+        #[arg(long, default_value_t = 0)]
+        jitter: u32,
+        /// Run a command at a recording time, such as `--at 10s=disconnect` or
+        /// `--at "20s=stall 2s"`. Repeatable. Commands are the ones `help` lists.
+        #[arg(long = "at", value_name = "TIME=COMMAND")]
+        at: Vec<String>,
+        /// Stay paused at the first frame until a client connects.
+        #[arg(long, conflicts_with = "paused")]
+        wait_for_client: bool,
+        /// Exit after the last frame. Exits with code 3 if no client got a frame.
+        #[arg(long)]
+        until_end: bool,
+        /// Write the server's statistics and trigger log as JSON to this file on exit.
+        #[arg(long)]
+        summary: Option<PathBuf>,
     },
     /// Show what a recording holds.
     Info {
@@ -147,6 +173,13 @@ async fn main() -> Result<()> {
             timing,
             header,
             no_prime,
+            actions,
+            drop,
+            jitter,
+            at,
+            wait_for_client,
+            until_end,
+            summary,
         } => {
             let passphrase = (!any_passphrase).then_some(passphrase);
             let timing = match timing.as_str() {
@@ -170,7 +203,34 @@ async fn main() -> Result<()> {
                 Command::HeaderMode(header),
                 Command::Prime(!no_prime),
             ];
-            cmd_play(&file, addr, passphrase, &settings, paused).await
+            if !(0.0..=100.0).contains(&drop) {
+                bail!("--drop is a percentage from 0 to 100");
+            }
+            let schedule = at
+                .iter()
+                .map(|a| console::Scheduled::parse(a))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(anyhow::Error::msg)?;
+            let options = PlayOptions {
+                settings: settings.to_vec(),
+                start: if paused {
+                    Start::Paused
+                } else if wait_for_client {
+                    Start::OnFirstClient
+                } else {
+                    Start::Now
+                },
+                action_mode: console::parse_action_mode(&actions).map_err(anyhow::Error::msg)?,
+                conditions: Conditions {
+                    drop_percent: drop,
+                    jitter_ms: jitter,
+                    no_passphrase_yet: false,
+                },
+                schedule,
+                until_end,
+                summary,
+            };
+            cmd_play(&file, addr, passphrase, options).await
         }
         Cmd::Frame {
             file,
@@ -274,12 +334,28 @@ async fn cmd_record(
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Start {
+    Now,
+    Paused,
+    OnFirstClient,
+}
+
+struct PlayOptions {
+    settings: Vec<Command>,
+    start: Start,
+    action_mode: ActionMode,
+    conditions: Conditions,
+    schedule: Vec<console::Scheduled>,
+    until_end: bool,
+    summary: Option<PathBuf>,
+}
+
 async fn cmd_play(
     file: &Path,
     addr: String,
     passphrase: Option<String>,
-    settings: &[Command],
-    paused: bool,
+    mut options: PlayOptions,
 ) -> Result<()> {
     let rec = Recording::open(file).with_context(|| format!("opening {}", file.display()))?;
     if rec.frames.is_empty() {
@@ -293,24 +369,27 @@ async fn cmd_play(
 
     let bus = Bus::new();
     let player = Player::spawn(Arc::new(rec.frames), bus.clone());
-    for command in settings {
+    for command in &options.settings {
         player.send(*command);
-    }
-    if !paused {
-        player.send(Command::Play);
     }
     let server = ReplayServer::start(
         ServerOptions {
             addr,
             passphrase: passphrase.clone(),
             actions,
+            action_mode: options.action_mode,
         },
         bus,
     )
     .await?;
+    server.set_conditions(options.conditions.clone());
+    let mut started = options.start == Start::Now;
+    if started {
+        player.send(Command::Play);
+    }
 
     eprintln!(
-        "Serving {} on {} ({}). Press Ctrl+C to stop.",
+        "Serving {} on {} ({}). Type `help` for faults to inject; Ctrl+C stops.",
         file.display(),
         server.addr(),
         match &passphrase {
@@ -318,30 +397,174 @@ async fn cmd_play(
             None => "any passphrase".into(),
         }
     );
-    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    if options.start == Start::OnFirstClient {
+        eprintln!("Waiting for a client to connect.");
+    }
+
+    // Commands typed on stdin. A closed stdin (as in CI) just stops this.
+    let (lines_tx, mut lines) = tokio::sync::mpsc::channel::<String>(16);
+    tokio::spawn(async move {
+        use tokio::io::AsyncBufReadExt;
+        let mut stdin = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+        while let Ok(Some(line)) = stdin.next_line().await {
+            if lines_tx.send(line).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut status = tokio::time::interval(Duration::from_secs(1));
+    let mut check = tokio::time::interval(Duration::from_millis(20));
     let mut triggers_shown = 0;
+    let mut last_t_us = 0;
+    let mut exit_code = 0;
     loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break,
-            _ = tick.tick() => {
+            Some(line) = lines.recv() => {
+                let line = line.trim();
+                if !line.is_empty() {
+                    match console::Console::parse(line) {
+                        Ok(command) => run_console(&command, &server, &player),
+                        Err(e) => eprintln!("  {e}"),
+                    }
+                }
+            }
+            _ = check.tick() => {
+                let p = player.state();
+                if !started && server.stats().clients > 0 {
+                    eprintln!("A client connected: playing.");
+                    player.send(Command::Play);
+                    started = true;
+                }
+                // A seek back or a loop makes earlier commands due again.
+                if p.t_us < last_t_us {
+                    for s in options.schedule.iter_mut().filter(|s| s.t_us > p.t_us) {
+                        s.done = false;
+                    }
+                }
+                last_t_us = p.t_us;
+                if started {
+                    for s in options.schedule.iter_mut().filter(|s| !s.done && s.t_us <= p.t_us) {
+                        s.done = true;
+                        eprintln!("  at {}: {:?}", format_us(s.t_us), s.command);
+                        run_console(&s.command, &server, &player);
+                    }
+                }
+                if options.until_end && started && !p.playing && p.index + 1 == p.frame_count {
+                    eprintln!("Played to the end.");
+                    if server.stats().frames_sent == 0 {
+                        eprintln!("No client received a frame.");
+                        exit_code = 3;
+                    }
+                    break;
+                }
+            }
+            _ = status.tick() => {
                 let p = player.state();
                 let s = server.stats();
                 eprintln!(
-                    "{:>8} / {}  frame {}/{}  {}{}  clients {}",
+                    "{:>8} / {}  frame {}/{}  {}{}  clients {}{}{}{}",
                     format_us(p.t_us), format_us(p.duration_us), p.index + 1, p.frame_count,
                     if p.playing { "playing" } else { "paused" },
                     if p.looping { " loop" } else { "" },
                     s.clients,
+                    if s.outage { "  OUTAGE" } else { "" },
+                    if s.stalled { "  STALLED" } else { "" },
+                    if s.locked_out { "  LOCKED OUT" } else { "" },
                 );
-                for t in s.triggers.iter().skip(triggers_shown) {
-                    eprintln!("  TriggerGameAction {} hold_ms={:?} (logged, not sent)", t.action_name, t.hold_ms);
+                let new = (s.triggers_total - triggers_shown).min(s.triggers.len() as u64) as usize;
+                for t in &s.triggers[s.triggers.len() - new..] {
+                    eprintln!(
+                        "  TriggerGameAction {}{} -> {} ({})",
+                        t.action_name,
+                        t.hold_ms.map(|ms| format!(" hold {ms} ms")).unwrap_or_default(),
+                        t.status.name(),
+                        t.message,
+                    );
                 }
-                triggers_shown = s.triggers.len();
+                triggers_shown = s.triggers_total;
             }
         }
     }
+
+    if let Some(path) = &options.summary {
+        let report = serde_json::json!({
+            "player": player.state(),
+            "server": server.stats(),
+        });
+        std::fs::write(path, serde_json::to_vec_pretty(&report)?)
+            .with_context(|| format!("writing {}", path.display()))?;
+    }
     server.stop().await;
+    if exit_code != 0 {
+        std::process::exit(exit_code);
+    }
     Ok(())
+}
+
+fn run_console(command: &console::Console, server: &ReplayServer, player: &Player) {
+    use console::Console as C;
+    let mut conditions = server.stats().conditions;
+    let result = match command {
+        C::Fault(fault) => server.fault(fault.clone()),
+        C::Drop(p) => {
+            conditions.drop_percent = *p;
+            server.set_conditions(conditions);
+            Ok(())
+        }
+        C::Jitter(ms) => {
+            conditions.jitter_ms = *ms;
+            server.set_conditions(conditions);
+            Ok(())
+        }
+        C::NoPassphrase(on) => {
+            conditions.no_passphrase_yet = *on;
+            server.set_conditions(conditions);
+            Ok(())
+        }
+        C::Actions(mode) => {
+            server.set_action_mode(*mode);
+            Ok(())
+        }
+        C::Play => {
+            player.send(Command::Play);
+            Ok(())
+        }
+        C::Pause => {
+            player.send(Command::Pause);
+            Ok(())
+        }
+        C::Seek { t_us } => {
+            player.send(Command::SeekTime(*t_us));
+            Ok(())
+        }
+        C::Clients => {
+            let clients = server.stats().client_list;
+            if clients.is_empty() {
+                eprintln!("  No clients.");
+            }
+            for c in clients {
+                eprintln!(
+                    "  {:>3}  {:<22} {:<24} sent {} skipped {} dropped {}",
+                    c.id,
+                    c.peer.unwrap_or_default(),
+                    c.user_agent.unwrap_or_default(),
+                    c.frames_sent,
+                    c.frames_skipped,
+                    c.frames_dropped
+                );
+            }
+            Ok(())
+        }
+        C::Help => {
+            eprintln!("{}", console::HELP);
+            Ok(())
+        }
+    };
+    if let Err(e) = result {
+        eprintln!("  {e}");
+    }
 }
 
 fn cmd_info(file: &Path) -> Result<()> {

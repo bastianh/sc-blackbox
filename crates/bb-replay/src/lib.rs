@@ -10,16 +10,22 @@
 //! - Priming hands a client that joins mid-recording the contract details it missed, by
 //!   appending them to its first frame (protobuf merges them in).
 //! - [`ReplayServer`] serves `GameTelemetryService` on a TCP address. It checks the passphrase
-//!   like the game, answers `ListTriggerableActions` with the recorded list, and logs
-//!   `TriggerGameAction` calls without forwarding them anywhere.
+//!   like the game, answers `ListTriggerableActions` with the recorded list, and answers
+//!   `TriggerGameAction` by an [`ActionMode`] without forwarding anything to a game.
+//! - [`Fault`] and [`Conditions`] make it misbehave like the game can: dropped connections,
+//!   restarts, stalls, lost or late frames, a corrupt frame, a new passphrase, lockouts.
 
+mod actions;
+mod faults;
 mod player;
 mod prime;
 pub mod rewrite;
 mod server;
 
+pub use actions::{ActionMode, ActionStatus, GameView, MAX_HOLD, RATE_LIMIT};
+pub use faults::{parse_ms, Conditions, Fault};
 pub use player::{
     Bus, Command, Emitted, HeaderMode, PlayState, Player, Timing, IDLE_INTERVAL, MAX_GAP,
 };
 pub use prime::Priming;
-pub use server::{ReplayServer, ServerError, ServerOptions, ServerStats, TriggerCall};
+pub use server::{ClientStats, ReplayServer, ServerError, ServerOptions, ServerStats, TriggerCall};

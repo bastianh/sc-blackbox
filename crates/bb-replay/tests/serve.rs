@@ -1,7 +1,10 @@
 use std::{sync::Arc, time::Duration};
 
 use bb_format::{wire, Frame};
-use bb_replay::{Bus, Command, HeaderMode, Player, ReplayServer, ServerOptions, Timing};
+use bb_replay::{
+    ActionMode, ActionStatus, Bus, Command, Conditions, Fault, HeaderMode, Player, ReplayServer,
+    ServerOptions, Timing,
+};
 use bytes::Bytes;
 use prost::Message;
 use sc_telemetry_client::Passphrase;
@@ -52,6 +55,7 @@ async fn start(passphrase: Option<&str>, frames: Arc<Vec<Frame>>) -> (Player, Re
             addr: "127.0.0.1:0".into(),
             passphrase: passphrase.map(str::to_owned),
             actions: actions(),
+            ..ServerOptions::default()
         },
         bus,
     )
@@ -333,25 +337,237 @@ async fn a_wrong_passphrase_is_rejected_like_the_game_does() {
 }
 
 #[tokio::test]
-async fn actions_come_from_the_recording_and_triggers_are_only_logged() {
-    let (_player, server) = start(Some("test"), frames(3)).await;
-    let link = sc_telemetry_client::connect(
-        &server.addr().to_string(),
-        Passphrase::parse("test").unwrap().as_ref(),
-    )
-    .await
-    .unwrap();
+async fn actions_come_from_the_recording_and_triggers_follow_the_game_rules() {
+    use sc_telemetry_proto::v1::TriggerGameActionStatus as S;
+    let (player, server) = start(Some("test"), frames(3)).await;
+    player.watch().wait_for(|s| s.frames_sent > 0).await.unwrap();
+    let link = connect(&server, "test").await;
     let listed = sc_telemetry_client::list_triggerable_actions(&link).await.unwrap();
     assert_eq!(listed, actions().actions);
 
-    let status = sc_telemetry_client::trigger_game_action(&link, "v_toggle_landing_system", Some(500))
-        .await
-        .unwrap();
-    assert_eq!(status, sc_telemetry_proto::v1::TriggerGameActionStatus::Ok);
+    let trigger = |name: &'static str, hold| {
+        let link = link.clone();
+        async move { sc_telemetry_client::trigger_game_action(&link, name, hold).await.unwrap() }
+    };
+    assert_eq!(trigger("v_toggle_landing_system", Some(500)).await, S::HoldNotAllowed);
+    assert_eq!(trigger("v_toggle_landing_system", None).await, S::Ok);
+    assert_eq!(trigger("v_toggle_landing_system", None).await, S::RateLimited);
+    assert_eq!(trigger("v_self_destruct", None).await, S::UnknownAction);
+
+    server.set_action_mode(ActionMode::Accept);
+    assert_eq!(trigger("v_self_destruct", Some(1)).await, S::Ok);
+    server.set_action_mode(ActionMode::Always(ActionStatus::Filtered));
+    assert_eq!(trigger("v_toggle_landing_system", None).await, S::Filtered);
+
     let triggers = server.stats().triggers;
-    assert_eq!(triggers.len(), 1);
+    assert_eq!(triggers.len(), 6);
     assert_eq!(triggers[0].action_name, "v_toggle_landing_system");
     assert_eq!(triggers[0].hold_ms, Some(500));
+    assert_eq!(triggers[0].status, ActionStatus::HoldNotAllowed);
+    assert!(triggers[0].t_us.is_some(), "the playhead is logged");
+    assert!(triggers[0].peer.as_deref().is_some_and(|p| p.starts_with("127.0.0.1:")));
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn triggers_are_filtered_while_the_played_frame_has_a_menu_open() {
+    use sc_telemetry_proto::v1::{GameFrame, TriggerGameActionStatus as S};
+    let menu = Arc::new(
+        (0..3u64)
+            .map(|i| {
+                let f = TelemetryStreamResponse {
+                    header: Some(FrameHeader { sequence: i + 1, game_time_unix_ms: 0 }),
+                    game: Some(GameFrame { menu_open: true, state: 3, ..GameFrame::default() }),
+                    ..TelemetryStreamResponse::default()
+                };
+                Frame::new(i * 50_000, Bytes::from(f.encode_to_vec()))
+            })
+            .collect::<Vec<_>>(),
+    );
+    let (player, server) = start(None, menu).await;
+    player.watch().wait_for(|s| s.frames_sent > 1).await.unwrap();
+    let link = connect(&server, "").await;
+    let status = sc_telemetry_client::trigger_game_action(&link, "v_toggle_landing_system", None)
+        .await
+        .unwrap();
+    assert_eq!(status, S::Filtered);
+    server.stop().await;
+}
+
+async fn connect(server: &ReplayServer, passphrase: &str) -> sc_telemetry_client::Link {
+    sc_telemetry_client::connect(
+        &server.addr().to_string(),
+        Passphrase::parse(passphrase).unwrap().as_ref(),
+    )
+    .await
+    .unwrap()
+}
+
+async fn stream_with(
+    server: &ReplayServer,
+    passphrase: &str,
+) -> Result<tonic::Streaming<TelemetryStreamResponse>, tonic::Status> {
+    let link = connect(server, passphrase).await;
+    let mut client = sc_telemetry_client::service_client(&link);
+    let mut stream = client.telemetry_stream(TelemetryStreamRequest {}).await?.into_inner();
+    // The server answers a rejected call with headers only; the first read shows it.
+    match stream.message().await? {
+        Some(_) => Ok(stream),
+        None => Err(tonic::Status::unknown("stream ended at once")),
+    }
+}
+
+async fn ended(stream: &mut tonic::Streaming<TelemetryStreamResponse>) -> Result<(), tonic::Status> {
+    loop {
+        match tokio::time::timeout(Duration::from_secs(5), stream.message())
+            .await
+            .expect("the stream ends")?
+        {
+            Some(_) => continue,
+            None => return Ok(()),
+        }
+    }
+}
+
+#[tokio::test]
+async fn disconnect_drops_the_connection_and_the_client_can_reconnect() {
+    let (_player, server) = start(None, frames(10)).await;
+    let mut stream = stream_with(&server, "").await.unwrap();
+    server.fault(Fault::Disconnect).unwrap();
+    let error = ended(&mut stream).await.expect_err("a dropped connection is an error");
+    assert_ne!(error.code(), Code::Ok);
+    assert!(stream_with(&server, "").await.is_ok(), "a new connection works");
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn outage_refuses_connections_until_it_ends() {
+    let (_player, server) = start(None, frames(10)).await;
+    let mut stream = stream_with(&server, "").await.unwrap();
+    server.fault(Fault::Outage { ms: 600 }).unwrap();
+    assert!(ended(&mut stream).await.is_err());
+    assert!(server.stats().outage);
+    let refused = sc_telemetry_client::connect(&server.addr().to_string(), None).await;
+    let during = match refused {
+        Err(_) => true,
+        Ok(link) => sc_telemetry_client::list_triggerable_actions(&link).await.is_err(),
+    };
+    assert!(during, "calls fail during the outage");
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(stream_with(&server, "").await.is_ok(), "the game is back");
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn end_streams_finishes_them_normally() {
+    let (_player, server) = start(None, frames(10)).await;
+    let mut stream = stream_with(&server, "").await.unwrap();
+    server.fault(Fault::EndStreams).unwrap();
+    ended(&mut stream).await.expect("status OK");
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn regenerating_the_passphrase_ends_streams_and_only_the_new_one_works() {
+    let (_player, server) = start(Some("old"), frames(10)).await;
+    let mut stream = stream_with(&server, "old").await.unwrap();
+    server
+        .fault(Fault::RegeneratePassphrase { passphrase: "new".into() })
+        .unwrap();
+    let error = ended(&mut stream).await.expect_err("UNAUTHENTICATED");
+    assert_eq!(error.code(), Code::Unauthenticated);
+    assert_eq!(stream_with(&server, "old").await.unwrap_err().code(), Code::Unauthenticated);
+    assert!(stream_with(&server, "new").await.is_ok());
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_burst_of_wrong_passphrases_locks_everyone_out_for_a_second() {
+    let (_player, server) = start(Some("right"), frames(10)).await;
+    for _ in 0..5 {
+        assert_eq!(stream_with(&server, "wrong").await.unwrap_err().code(), Code::Unauthenticated);
+    }
+    assert_eq!(
+        stream_with(&server, "right").await.unwrap_err().code(),
+        Code::ResourceExhausted,
+        "even the right passphrase"
+    );
+    assert!(server.stats().locked_out);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert!(stream_with(&server, "right").await.is_ok());
+
+    server.fault(Fault::Lockout).unwrap();
+    assert_eq!(stream_with(&server, "right").await.unwrap_err().code(), Code::ResourceExhausted);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn no_passphrase_yet_is_unavailable() {
+    let (_player, server) = start(Some("right"), frames(10)).await;
+    server.set_conditions(Conditions { no_passphrase_yet: true, ..Conditions::default() });
+    assert_eq!(stream_with(&server, "right").await.unwrap_err().code(), Code::Unavailable);
+    server.set_conditions(Conditions::default());
+    assert!(stream_with(&server, "right").await.is_ok());
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn a_corrupt_frame_breaks_decoding_and_raw_clients_see_its_bytes() {
+    let (_player, server) = start(None, frames(10)).await;
+    let mut raw = raw_stream(&server).await;
+    raw.message().await.unwrap().unwrap();
+    let mut decoded = stream_with(&server, "").await.unwrap();
+    server.fault(Fault::CorruptFrame).unwrap();
+
+    let error = ended(&mut decoded).await.expect_err("the SDK client can't decode it");
+    assert_eq!(error.code(), Code::Internal);
+    let mut corrupt = false;
+    for _ in 0..5 {
+        let bytes = raw.message().await.unwrap().unwrap();
+        if TelemetryStreamResponse::decode(bytes).is_err() {
+            corrupt = true;
+            break;
+        }
+    }
+    assert!(corrupt);
+    let _ = next(&mut raw).await; // and the stream goes on
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn dropped_frames_and_stalls_are_counted_per_client() {
+    let (player, server) = start(None, frames(10)).await;
+    let mut raw = raw_stream(&server).await;
+    raw.message().await.unwrap().unwrap();
+    let id = server.stats().client_list[0].id;
+
+    server.set_conditions(Conditions { drop_percent: 100.0, ..Conditions::default() });
+    let before = player.state().frames_sent;
+    player.watch().wait_for(|s| s.frames_sent >= before + 5).await.unwrap();
+    let client = server.stats().client_list.into_iter().find(|c| c.id == id).unwrap();
+    assert!(client.frames_dropped >= 4, "{client:?}");
+    assert!(client.user_agent.is_some());
+
+    server.set_conditions(Conditions::default());
+    server.fault(Fault::Stall { ms: 300 }).unwrap();
+    assert!(server.stats().stalled);
+    let started = std::time::Instant::now();
+    let _ = next(&mut raw).await;
+    assert!(started.elapsed() >= Duration::from_millis(250), "nothing during the stall");
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn kick_drops_one_client_and_leaves_the_others() {
+    let (_player, server) = start(None, frames(10)).await;
+    let mut first = stream_with(&server, "").await.unwrap();
+    let mut second = stream_with(&server, "").await.unwrap();
+    let ids: Vec<u64> = server.stats().client_list.iter().map(|c| c.id).collect();
+    assert_eq!(ids.len(), 2);
+    server.fault(Fault::Kick { client: ids[0] }).unwrap();
+    assert!(ended(&mut first).await.is_err());
+    assert!(second.message().await.unwrap().is_some(), "the other client keeps streaming");
+    assert!(server.fault(Fault::Kick { client: 999 }).is_err());
     server.stop().await;
 }
 

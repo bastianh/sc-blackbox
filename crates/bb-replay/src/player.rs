@@ -32,6 +32,9 @@ pub struct Emitted {
     pub bytes: Bytes,
     /// What a client that just joined gets instead: `bytes` plus the state it missed.
     pub primed: Bytes,
+    /// The frame's index and receive time in the recording.
+    pub index: usize,
+    pub t_us: u64,
 }
 
 /// Carries the frames being played to every client of the server.
@@ -314,6 +317,8 @@ impl Clock {
         self.bus.send(Emitted {
             bytes,
             primed: primed.unwrap_or(base),
+            index,
+            t_us: frame.t_us,
         });
         self.last_sent = Some(index);
         self.discontinuity = false;

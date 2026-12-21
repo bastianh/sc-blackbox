@@ -63,6 +63,21 @@ the game's, and hands clients that join mid-recording the contract details they 
 the header changes; every other byte is as recorded. `--header original --no-prime` sends the
 recorded bytes unchanged; `--timing 50` sends a frame every 50 ms instead of as recorded.
 
+`bb play` is also a fake game for testing a client's error handling. While it runs, type
+`help` for the faults it can inject: `disconnect`, `outage 5s`, `stall 2s`, `corrupt`,
+`regen <passphrase>`, `lockout`, `drop 10`, `jitter 40`, `nopass on`, `actions filtered`...
+`TriggerGameAction` follows the game's rules by default (rate limit, holds, `FILTERED` while a
+menu is open); nothing is ever forwarded to a game. For CI, schedule faults at recording times
+and stop at the end:
+
+```
+bb play session.bbrec --addr 127.0.0.1:2950 --wait-for-client --until-end `
+  --at 10s=disconnect --at "20s=stall 2s" --summary replay.json
+```
+
+It exits with code 3 if no client received a frame; `replay.json` has the client list and every
+trigger call with its answer.
+
 Other commands: `bb info [--frames]`, `bb frame x.bbrec 100 [--catalog | --overview]`,
 `bb import <capture.pb> -o x.bbrec`, `bb export x.bbrec -o capture.pb`.
 

@@ -97,19 +97,81 @@ export interface PlayState {
   sent_sequence: number;
 }
 
+export type ActionStatus =
+  | "ok"
+  | "unknownAction"
+  | "mapInactive"
+  | "rateLimited"
+  | "failed"
+  | "holdNotAllowed"
+  | "filtered";
+
+export const ACTION_STATUSES: ActionStatus[] = [
+  "ok",
+  "unknownAction",
+  "mapInactive",
+  "rateLimited",
+  "failed",
+  "holdNotAllowed",
+  "filtered",
+];
+
+export type ActionMode =
+  | { kind: "accept" }
+  | { kind: "gameLike" }
+  | { kind: "always"; value: ActionStatus };
+
 export interface TriggerCall {
   unix_ms: number;
+  t_us: number | null;
+  peer: string | null;
   action_name: string;
   hold_ms: number | null;
+  status: ActionStatus;
+  message: string;
 }
+
+export interface ClientStats {
+  id: number;
+  peer: string | null;
+  user_agent: string | null;
+  connected_unix_ms: number;
+  frames_sent: number;
+  frames_skipped: number;
+  frames_dropped: number;
+}
+
+export interface Conditions {
+  drop_percent: number;
+  jitter_ms: number;
+  no_passphrase_yet: boolean;
+}
+
+export type Fault =
+  | { kind: "disconnect" }
+  | { kind: "outage"; ms: number }
+  | { kind: "endStreams" }
+  | { kind: "stall"; ms: number }
+  | { kind: "corruptFrame" }
+  | { kind: "regeneratePassphrase"; passphrase: string }
+  | { kind: "lockout" }
+  | { kind: "kick"; client: number };
 
 export interface ServerStats {
   addr: string;
   clients: number;
+  client_list: ClientStats[];
   streams_opened: number;
   frames_sent: number;
   rejected_calls: number;
   triggers: TriggerCall[];
+  triggers_total: number;
+  conditions: Conditions;
+  action_mode: ActionMode;
+  passphrase_required: boolean;
+  locked_out: boolean;
+  outage: boolean;
+  stalled: boolean;
 }
 
 export interface RecorderStatus {
@@ -160,6 +222,9 @@ export const api = {
   serverStart: (addr: string, passphrase: string | null) =>
     invoke<ServerStats>("server_start", { addr, passphrase }),
   serverStop: () => invoke<void>("server_stop"),
+  serverFault: (fault: Fault) => invoke<void>("server_fault", { fault }),
+  serverConditions: (conditions: Conditions) => invoke<void>("server_conditions", { conditions }),
+  serverActionMode: (mode: ActionMode) => invoke<void>("server_action_mode", { mode }),
   passphraseSaved: () => invoke<boolean>("passphrase_saved"),
   passphraseForget: () => invoke<void>("passphrase_forget"),
   recordStart: (args: {

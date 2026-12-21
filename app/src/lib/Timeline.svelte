@@ -1,17 +1,20 @@
 <script lang="ts">
   // Lanes of a recording over time. Click or drag anywhere on the tracks to move the playhead.
-  import type { EventMark, Lane, MarkerInfo } from "./api";
+  import type { EventMark, Lane, MarkerInfo, TriggerCall } from "./api";
   import { formatTime } from "./format";
 
   interface Props {
     lanes: Lane[];
     events: EventMark[];
     markers: MarkerInfo[];
+    /// TriggerGameAction calls to the replay, at the playhead they arrived at.
+    triggers: TriggerCall[];
     duration_us: number;
     t_us: number;
     onseek: (t_us: number) => void;
   }
-  let { lanes, events, markers, duration_us, t_us, onseek }: Props = $props();
+  let { lanes, events, markers, triggers, duration_us, t_us, onseek }: Props = $props();
+  const placedTriggers = $derived(triggers.filter((t) => t.t_us !== null));
 
   const pct = (t: number) => (duration_us > 0 ? (t / duration_us) * 100 : 0);
   const ticks = $derived([0, 0.25, 0.5, 0.75, 1].map((f) => f * duration_us));
@@ -50,6 +53,7 @@
     {/each}
     {#if events.length}<div class="label">Events</div>{/if}
     <div class="label">Markers</div>
+    {#if placedTriggers.length}<div class="label">Triggers</div>{/if}
     <div class="label axis"></div>
   </div>
   <div
@@ -97,6 +101,17 @@
         ></div>
       {/each}
     </div>
+    {#if placedTriggers.length}
+      <div class="track">
+        {#each placedTriggers as t}
+          <div
+            class={["tick", t.status === "ok" ? "trigger-ok" : "trigger-refused"]}
+            style:left="{pct(t.t_us ?? 0)}%"
+            title="{formatTime(t.t_us ?? 0)} {t.action_name}: {t.status}"
+          ></div>
+        {/each}
+      </div>
+    {/if}
     <div class="track axis">
       {#each ticks as t, i}
         <span class={{ end: i === ticks.length - 1 }} style:left="{pct(t)}%">{formatTime(t)}</span>
@@ -176,6 +191,12 @@
     width: 2px;
     margin-left: -1px;
     background: var(--muted);
+  }
+  .tick.trigger-ok {
+    background: var(--ok);
+  }
+  .tick.trigger-refused {
+    background: var(--warn);
   }
   .tick.event {
     background: #c678dd;

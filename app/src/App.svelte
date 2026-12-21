@@ -10,6 +10,7 @@
     type Transport,
   } from "./lib/api";
   import Chart from "./lib/Chart.svelte";
+  import FakeGame from "./lib/FakeGame.svelte";
   import { formatBytes, formatTime } from "./lib/format";
   import Inspector from "./lib/Inspector.svelte";
   import Timeline from "./lib/Timeline.svelte";
@@ -77,7 +78,9 @@
 
   $effect(() => {
     api.passphraseSaved().then((saved) => (recSaved = saved), () => (recSaved = false));
-    api.startupFile().then((path) => path && openFile(path));
+    api.startupFile().then((path) => {
+      if (path) openFile(path);
+    });
   });
 
   // The inspector follows the playhead. One request at a time; the newest index wins.
@@ -327,19 +330,14 @@
           <button class="primary" onclick={startServer}>Start server</button>
         {/if}
       </div>
-      {#if status.server?.triggers.length}
-        <h3>TriggerGameAction calls (logged, never sent to a game)</h3>
-        <ul class="log">
-          {#each status.server.triggers.slice().reverse() as t}
-            <li>
-              <span class="muted">{new Date(t.unix_ms).toLocaleTimeString()}</span>
-              {t.action_name}{t.hold_ms ? ` · hold ${t.hold_ms} ms` : ""}
-            </li>
-          {/each}
-        </ul>
-      {/if}
     </section>
   </div>
+
+  {#if status.server}
+    <section class="card">
+      <FakeGame server={status.server} onerror={(e) => (error = e)} />
+    </section>
+  {/if}
 
   <section class="card">
     <div class="row">
@@ -368,6 +366,7 @@
         lanes={recording.overview.lanes}
         events={recording.overview.events}
         markers={recording.markers}
+        triggers={status.server?.triggers ?? []}
         duration_us={player.duration_us}
         t_us={player.t_us}
         onseek={(t) => transport({ kind: "seekTime", value: t })}

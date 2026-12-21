@@ -9,7 +9,8 @@ use bb_format::{Frame, Meta, Recording, Summary, Writer};
 use bb_inspect::{Overview, Reading, Series};
 use bb_record::{record, RecordError, RecordOptions, RecordStats};
 use bb_replay::{
-    Bus, Command, HeaderMode, PlayState, Player, ReplayServer, ServerOptions, ServerStats, Timing,
+    ActionMode, Bus, Command, Conditions, Fault, HeaderMode, PlayState, Player, ReplayServer,
+    ServerOptions, ServerStats, Timing,
 };
 use prost::Message;
 use sc_telemetry_client::Passphrase;
@@ -248,6 +249,7 @@ async fn server_start(
             addr,
             passphrase,
             actions,
+            ..ServerOptions::default()
         },
         state.bus.clone(),
     )
@@ -256,6 +258,32 @@ async fn server_start(
     let stats = started.stats();
     *server = Some(started);
     Ok(stats)
+}
+
+#[tauri::command]
+async fn server_fault(state: State<'_, AppState>, fault: Fault) -> CmdResult<()> {
+    let server = state.server.lock().await;
+    server.as_ref().ok_or("Start the replay server first.")?.fault(fault)
+}
+
+#[tauri::command]
+async fn server_conditions(state: State<'_, AppState>, conditions: Conditions) -> CmdResult<()> {
+    let server = state.server.lock().await;
+    server
+        .as_ref()
+        .ok_or("Start the replay server first.")?
+        .set_conditions(conditions);
+    Ok(())
+}
+
+#[tauri::command]
+async fn server_action_mode(state: State<'_, AppState>, mode: ActionMode) -> CmdResult<()> {
+    let server = state.server.lock().await;
+    server
+        .as_ref()
+        .ok_or("Start the replay server first.")?
+        .set_action_mode(mode);
+    Ok(())
 }
 
 #[tauri::command]
@@ -444,6 +472,9 @@ fn main() {
             series,
             transport,
             server_start,
+            server_fault,
+            server_conditions,
+            server_action_mode,
             server_stop,
             passphrase_saved,
             passphrase_forget,

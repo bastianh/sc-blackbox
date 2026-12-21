@@ -112,14 +112,27 @@ WAL mode and one transaction per chunk, so a crash loses at most the last second
   recording fits for now.
 
 ### M2 fake game
-- Fault injection: disconnect, end stream, stall, drop frames, jitter, corrupt frame,
-  passphrase regenerated (`UNAUTHENTICATED`), wrong-passphrase burst (`RESOURCE_EXHAUSTED`),
-  no passphrase yet (`UNAVAILABLE`).
-- Actions: serve the recorded action list, log every `TriggerGameAction` on the timeline.
-  Responses fixed per action, or game-like: 200 ms rate limit, holdable check, 10 s hold cap,
-  `FILTERED` while the current frame has the menu open. Never forwards anything to a game.
-- Client list with per-client frame counts.
-- CLI for CI: `bb play --until-end --exit-code`, export to SDK capture for `MockServer::replay_file`.
+- [x] One-off faults: disconnect (connections dropped at the TCP level, like a crash), restart
+  (disconnect, then refuse connections for a while), end streams (status OK), stall, corrupt
+  frame, regenerate passphrase (streams end `UNAUTHENTICATED`, only the new one works),
+  lockout (`RESOURCE_EXHAUSTED` for 1 s), kick one client.
+- [x] Lasting conditions: lose a share of frames, jitter, no passphrase yet (`UNAVAILABLE`).
+- [x] Game-like auth: 5 wrong passphrases within 1 s lock every caller out for 1 s, even with
+  the right one. The game's numbers aren't documented; these are guesses.
+- [x] `TriggerGameAction` modes: game rules (default), OK to everything, or one status for all.
+  Game rules: only recorded actions (`UNKNOWN_ACTION`), holds only for holdable ones
+  (`HOLD_NOT_ALLOWED`), 200 ms between triggers of an action and nothing while its hold runs
+  (`RATE_LIMITED`, holds capped at 10 s), `FILTERED` while the frame being played has a menu
+  open or is loading or in the front end. Calls are logged with the playhead, the client and
+  the answer, and drawn on the timeline. Nothing is forwarded to a game.
+- [ ] `MAP_INACTIVE` by action category (for example ship actions while on foot). The game's
+  rule isn't documented.
+- [ ] Per-action fixed answers (one status for every call exists).
+- [x] Client list: address, user agent, frames sent, skipped (slow reader) and dropped (faults).
+- [x] CLI: faults typed on stdin while `bb play` runs, `--at <time>=<command>` at recording
+  times, `--drop`, `--jitter`, `--actions`, `--wait-for-client`, `--until-end` (exit code 3 if no
+  client got a frame), `--summary <file.json>`. `bb export` already writes SDK captures for
+  `MockServer::replay_file`.
 
 ### M3 bookmarks
 - Manual point and range bookmarks, global hotkey while in game.
