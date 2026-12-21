@@ -11,6 +11,7 @@ sc-telemetry-proto.workspace = true
 bytes.workspace = true
 prost.workspace = true
 rusqlite.workspace = true
+serde.workspace = true
 thiserror.workspace = true
 tonic = { workspace = true, features = ["codegen"] }
 zstd.workspace = true

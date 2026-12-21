@@ -1,6 +1,7 @@
 //! `bb`: record, replay, inspect and convert telemetry recordings without the app.
 
 mod console;
+mod marks;
 mod stats;
 
 use std::{
@@ -11,7 +12,7 @@ use std::{
 
 use anyhow::{bail, Context, Result};
 use bb_format::{capture, Info, Meta, Recording, Writer};
-use bb_record::{record, LinkState, RecordOptions, RecordStats};
+use bb_record::{LinkState, RecordOptions, Recorder};
 use bb_replay::{
     ActionMode, Bus, Command, Conditions, HeaderMode, Player, ReplayServer, ServerOptions, Timing,
 };
@@ -19,8 +20,7 @@ use clap::{Parser, Subcommand};
 use prost::Message;
 use sc_telemetry_client::Passphrase;
 use sc_telemetry_proto::v1::ListTriggerableActionsResponse;
-use tokio::sync::watch;
-use tokio_util::sync::CancellationToken;
+
 
 #[derive(Parser)]
 #[command(name = "bb", version, about = "Record and replay Star Citizen telemetry (unofficial)")]
@@ -31,11 +31,22 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Record the game's telemetry stream until Ctrl+C.
+    /// Record the game's telemetry stream until Ctrl+C. Type `mark`, `range` or `save` while it
+    /// runs to bookmark the moment or save an instant replay.
     Record {
-        /// Output file (.bbrec). Must not exist.
-        #[arg(short, long)]
-        output: PathBuf,
+        /// Output file (.bbrec). Must not exist. Leave it out with --replay to keep only the
+        /// instant-replay buffer.
+        #[arg(short, long, required_unless_present = "replay")]
+        output: Option<PathBuf>,
+        /// Auto-bookmark rules (TOML) to run while recording. `bb rules --example` prints some.
+        #[arg(long)]
+        rules: Option<PathBuf>,
+        /// Keep this much of the stream in memory, such as `5m`; `save` writes it to a file.
+        #[arg(long)]
+        replay: Option<String>,
+        /// Where `save` puts instant replays. Default: the current folder.
+        #[arg(long)]
+        replay_dir: Option<PathBuf>,
         /// Address of the game's telemetry service.
         #[arg(long, default_value = "127.0.0.1:2942")]
         addr: String,
@@ -108,6 +119,38 @@ enum Cmd {
         /// Write the server's statistics and trigger log as JSON to this file on exit.
         #[arg(long)]
         summary: Option<PathBuf>,
+        /// Play only this part, such as `10s-20s` or `1:00-1:30`.
+        #[arg(long, conflicts_with = "bookmark")]
+        range: Option<String>,
+        /// Play only this bookmarked range (by id or label), or start at this bookmarked point.
+        #[arg(long)]
+        bookmark: Option<String>,
+    },
+    /// List, add or delete bookmarks.
+    Bookmarks {
+        file: PathBuf,
+        #[command(subcommand)]
+        action: Option<MarkCmd>,
+        /// Print the list as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run auto-bookmark rules over a recording. Replaces the bookmarks rules made before.
+    Rules {
+        #[arg(required_unless_present = "example")]
+        file: Option<PathBuf>,
+        /// The rule file (TOML).
+        #[arg(long, required_unless_present_any = ["example", "clear"])]
+        rules: Option<PathBuf>,
+        /// Show what the rules find without writing it.
+        #[arg(long)]
+        dry_run: bool,
+        /// Remove every bookmark rules made.
+        #[arg(long, conflicts_with_all = ["rules", "dry_run"])]
+        clear: bool,
+        /// Print example rules, with every kind of condition explained.
+        #[arg(long)]
+        example: bool,
     },
     /// Show what a recording holds.
     Info {
@@ -146,6 +189,25 @@ enum Cmd {
     },
 }
 
+#[derive(Subcommand)]
+enum MarkCmd {
+    /// Add a point, or a range with --to. Times: 1:23.5, 83.5s, 1500ms.
+    Add {
+        at: String,
+        #[arg(long)]
+        to: Option<String>,
+        #[arg(long, default_value = "")]
+        label: String,
+        #[arg(long, default_value = "")]
+        note: String,
+        /// A CSS color such as #ff7b72.
+        #[arg(long)]
+        color: Option<String>,
+    },
+    /// Delete a bookmark by id.
+    Delete { id: i64 },
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -156,12 +218,37 @@ async fn main() -> Result<()> {
     match Cli::parse().command {
         Cmd::Record {
             output,
+            rules,
+            replay,
+            replay_dir,
             addr,
             passphrase,
             game_version,
             note,
             no_reconnect,
-        } => cmd_record(output, addr, passphrase, game_version, note, !no_reconnect).await,
+        } => {
+            let rules = match rules {
+                Some(path) => {
+                    let text = std::fs::read_to_string(&path)
+                        .with_context(|| format!("reading {}", path.display()))?;
+                    Some(bb_rules::RuleSet::parse(&text).with_context(|| format!("checking {}", path.display()))?)
+                }
+                None => None,
+            };
+            let replay_window = replay
+                .map(|r| marks::parse_time_us(&r).map(Duration::from_micros))
+                .transpose()?;
+            let options = RecordCli {
+                output,
+                rules,
+                replay_window,
+                replay_dir: replay_dir.unwrap_or_else(|| PathBuf::from(".")),
+                game_version,
+                note,
+                reconnect: !no_reconnect,
+            };
+            cmd_record(addr, passphrase, options).await
+        }
         Cmd::Play {
             file,
             addr,
@@ -180,6 +267,8 @@ async fn main() -> Result<()> {
             wait_for_client,
             until_end,
             summary,
+            range,
+            bookmark,
         } => {
             let passphrase = (!any_passphrase).then_some(passphrase);
             let timing = match timing.as_str() {
@@ -229,8 +318,39 @@ async fn main() -> Result<()> {
                 schedule,
                 until_end,
                 summary,
+                range: range.as_deref().map(marks::parse_range).transpose()?,
+                bookmark,
             };
             cmd_play(&file, addr, passphrase, options).await
+        }
+        Cmd::Bookmarks { file, action, json } => match action {
+            None => marks::list(&file, json),
+            Some(MarkCmd::Add {
+                at,
+                to,
+                label,
+                note,
+                color,
+            }) => marks::add(&file, &at, to.as_deref(), label, note, color),
+            Some(MarkCmd::Delete { id }) => marks::delete(&file, id),
+        },
+        Cmd::Rules {
+            file,
+            rules,
+            dry_run,
+            clear,
+            example,
+        } => {
+            if example {
+                print!("{}", bb_rules::EXAMPLE);
+                return Ok(());
+            }
+            let file = file.expect("clap requires a file");
+            match rules {
+                _ if clear => marks::clear_rules(&file),
+                Some(rules) => marks::run_rules(&file, &rules, dry_run),
+                None => unreachable!("clap requires --rules or --clear"),
+            }
         }
         Cmd::Frame {
             file,
@@ -254,14 +374,24 @@ async fn main() -> Result<()> {
     }
 }
 
-async fn cmd_record(
-    output: PathBuf,
-    addr: String,
-    passphrase: Option<String>,
+struct RecordCli {
+    output: Option<PathBuf>,
+    rules: Option<bb_rules::RuleSet>,
+    replay_window: Option<Duration>,
+    replay_dir: PathBuf,
     game_version: Option<String>,
     note: Option<String>,
     reconnect: bool,
-) -> Result<()> {
+}
+
+const RECORD_HELP: &str = "\
+Commands (type one and press Enter):
+  mark [label]     bookmark this moment
+  range [label]    start a range bookmark; type it again to end it
+  save [file]      save the instant replay (needs --replay)
+  help";
+
+async fn cmd_record(addr: String, passphrase: Option<String>, options: RecordCli) -> Result<()> {
     let passphrase = match Passphrase::parse(passphrase.as_deref().unwrap_or_default()) {
         Ok(Some(p)) => p,
         Ok(None) => bail!(
@@ -274,44 +404,90 @@ async fn cmd_record(
     let mut meta = Meta::new()
         .with("source", format!("live {addr}"))
         .with("app", concat!("bb-cli ", env!("CARGO_PKG_VERSION")));
-    if let Some(v) = game_version {
-        meta = meta.with("game_version", v);
+    if let Some(v) = &options.game_version {
+        meta = meta.with("game_version", v.clone());
     }
-    if let Some(n) = note {
-        meta = meta.with("note", n);
+    if let Some(n) = &options.note {
+        meta = meta.with("note", n.clone());
     }
-    let writer = Writer::create(&output, &meta)
-        .with_context(|| format!("creating {}", output.display()))?;
+    let writer = match &options.output {
+        Some(output) => Some(
+            Writer::create(output, &meta).with_context(|| format!("creating {}", output.display()))?,
+        ),
+        None => None,
+    };
+    let rule_count = options.rules.as_ref().map_or(0, bb_rules::RuleSet::len);
 
-    let stop = CancellationToken::new();
-    let (stats_tx, mut stats_rx) = watch::channel(RecordStats::default());
-    let task = tokio::spawn(record(
+    let recorder = Recorder::start(
         RecordOptions {
             addr: addr.clone(),
             passphrase: Some(passphrase),
-            reconnect,
+            reconnect: options.reconnect,
+            rules: options.rules.clone(),
+            replay_window: options.replay_window,
         },
         writer,
-        stop.clone(),
-        stats_tx,
-    ));
+    );
 
-    eprintln!("Recording {addr} to {}. Press Ctrl+C to stop.", output.display());
+    match &options.output {
+        Some(output) => eprintln!("Recording {addr} to {}.", output.display()),
+        None => eprintln!("Recording {addr} for instant replay only: no file until `save`."),
+    }
+    if rule_count > 0 {
+        eprintln!("Running {rule_count} bookmark rule(s).");
+    }
+    if let Some(w) = options.replay_window {
+        eprintln!("Keeping the last {} for instant replay.", format_us(w.as_micros() as u64));
+    }
+    eprintln!("Type `mark`, `range` or `save` and Enter; Ctrl+C stops.");
+
+    let mut lines = stdin_lines();
     let mut tick = tokio::time::interval(Duration::from_secs(1));
+    let mut shown_bookmarks = 0;
     loop {
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
-                stop.cancel();
-                break;
+            _ = tokio::signal::ctrl_c() => break,
+            Some(line) = lines.recv() => {
+                let line = line.trim();
+                let (word, rest) = line.split_once(' ').unwrap_or((line, ""));
+                match word {
+                    "" => {}
+                    "mark" | "m" => {
+                        let b = recorder.bookmark(rest);
+                        eprintln!("  Bookmark \"{}\" at {}.", b.label, format_us(b.t_start_us));
+                    }
+                    "range" | "r" => match recorder.toggle_range(rest) {
+                        None => eprintln!("  Range started at {}. Type `range` again to end it.", format_us(recorder.elapsed_us())),
+                        Some(b) => eprintln!(
+                            "  Range \"{}\" {} - {}.",
+                            b.label,
+                            format_us(b.t_start_us),
+                            format_us(b.t_end_us.unwrap_or_default())
+                        ),
+                    },
+                    "save" | "s" => save_replay(&recorder, rest, &options, &meta),
+                    "help" | "?" => eprintln!("{RECORD_HELP}"),
+                    other => eprintln!("  Unknown command {other:?}. {RECORD_HELP}"),
+                }
+                // Typed bookmarks were already confirmed; the status line reports the rest.
+                shown_bookmarks = recorder.stats().bookmarks;
             }
             _ = tick.tick() => {
-                let s = stats_rx.borrow_and_update().clone();
+                let s = recorder.stats();
                 eprintln!(
-                    "{:>8}  {:?}  frames {}  seq {}  stalls {}  resets {}  disconnects {}{}",
+                    "{:>8}  {:?}  frames {}  seq {}  stalls {}  resets {}  disconnects {}  bookmarks {}{}{}{}",
                     format_us(s.elapsed_us), s.state, s.frames, s.last_sequence,
-                    s.stalls, s.sequence_resets, s.disconnects,
+                    s.stalls, s.sequence_resets, s.disconnects, s.bookmarks,
+                    if options.replay_window.is_some() { format!("  replay {}", format_us(s.replay_us)) } else { String::new() },
+                    if s.range_open_since_us.is_some() { "  RANGE OPEN" } else { "" },
                     s.last_error.as_deref().map(|e| format!("  ({e})")).unwrap_or_default(),
                 );
+                if s.bookmarks > shown_bookmarks {
+                    if let Some((label, t)) = &s.last_bookmark {
+                        eprintln!("  Bookmark \"{label}\" at {}.", format_us(*t));
+                    }
+                    shown_bookmarks = s.bookmarks;
+                }
                 if matches!(s.state, LinkState::Stopped | LinkState::Unauthenticated) {
                     break;
                 }
@@ -319,21 +495,63 @@ async fn cmd_record(
         }
     }
 
-    let summary = task.await??;
-    let final_state = stats_rx.borrow().state;
-    eprintln!(
-        "Saved {} frames, {} ({} raw, {} stored).",
-        summary.frames,
-        format_us(summary.duration_us),
-        format_bytes(summary.raw_bytes),
-        format_bytes(summary.stored_bytes)
-    );
+    let final_state = recorder.stats().state;
+    let bookmarks = recorder.stats().bookmarks;
+    if let Some(summary) = recorder.stop().await? {
+        eprintln!(
+            "Saved {} frames, {} ({} raw, {} stored), {bookmarks} bookmark(s).",
+            summary.frames,
+            format_us(summary.duration_us),
+            format_bytes(summary.raw_bytes),
+            format_bytes(summary.stored_bytes)
+        );
+    }
     if final_state == LinkState::Unauthenticated {
         bail!("{}", sc_telemetry_client::PASSPHRASE_HINT);
     }
     Ok(())
 }
 
+fn save_replay(recorder: &Recorder, path: &str, options: &RecordCli, meta: &Meta) {
+    let Some(snapshot) = recorder.replay() else {
+        eprintln!("  No instant replay: start with --replay 5m to keep the last five minutes.");
+        return;
+    };
+    if snapshot.is_empty() {
+        eprintln!("  The instant replay is empty: no frames yet.");
+        return;
+    }
+    let path = if path.trim().is_empty() {
+        options.replay_dir.join(bb_record::replay_file_name())
+    } else {
+        PathBuf::from(path.trim())
+    };
+    // Writing a few minutes takes milliseconds; the stream keeps going on its own task.
+    match snapshot.save(&path, meta) {
+        Ok(s) => eprintln!(
+            "  Saved the last {} ({} frames) to {}.",
+            format_us(s.duration_us),
+            s.frames,
+            path.display()
+        ),
+        Err(e) => eprintln!("  Couldn't save {}: {e}", path.display()),
+    }
+}
+
+/// Lines typed on stdin. A closed stdin (as in CI) just ends the channel. A plain thread, not
+/// Tokio's stdin: the runtime waits for its blocking read at shutdown, so Ctrl+C would hang.
+fn stdin_lines() -> tokio::sync::mpsc::Receiver<String> {
+    let (tx, rx) = tokio::sync::mpsc::channel::<String>(16);
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lines() {
+            let Ok(line) = line else { break };
+            if tx.blocking_send(line).is_err() {
+                break;
+            }
+        }
+    });
+    rx
+}
 #[derive(Clone, Copy, PartialEq)]
 enum Start {
     Now,
@@ -349,6 +567,8 @@ struct PlayOptions {
     schedule: Vec<console::Scheduled>,
     until_end: bool,
     summary: Option<PathBuf>,
+    range: Option<(u64, u64)>,
+    bookmark: Option<String>,
 }
 
 async fn cmd_play(
@@ -367,10 +587,28 @@ async fn cmd_play(
         .and_then(|a| ListTriggerableActionsResponse::decode(a.data.as_ref()).ok())
         .unwrap_or_default();
 
+    let mut range = options.range;
+    let mut start_at = None;
+    if let Some(which) = &options.bookmark {
+        let b = marks::find(&rec, which)?;
+        match b.t_end_us {
+            Some(end) => range = Some((b.t_start_us, end)),
+            None => start_at = Some(b.t_start_us),
+        }
+        eprintln!("Bookmark: {}", marks::describe(b));
+    }
+
     let bus = Bus::new();
     let player = Player::spawn(Arc::new(rec.frames), bus.clone());
     for command in &options.settings {
         player.send(*command);
+    }
+    if let Some((a, b)) = range {
+        player.send(Command::Range(Some((a, b))));
+        eprintln!("Playing only {} - {}.", format_us(a), format_us(b));
+    }
+    if let Some(t) = start_at {
+        player.send(Command::SeekTime(t));
     }
     let server = ReplayServer::start(
         ServerOptions {
@@ -402,17 +640,7 @@ async fn cmd_play(
         eprintln!("Waiting for a client to connect.");
     }
 
-    // Commands typed on stdin. A closed stdin (as in CI) just stops this. A plain thread, not
-    // Tokio's stdin: the runtime waits for its blocking read at shutdown, so Ctrl+C would hang.
-    let (lines_tx, mut lines) = tokio::sync::mpsc::channel::<String>(16);
-    std::thread::spawn(move || {
-        for line in std::io::stdin().lines() {
-            let Ok(line) = line else { break };
-            if lines_tx.blocking_send(line).is_err() {
-                break;
-            }
-        }
-    });
+    let mut lines = stdin_lines();
 
     let mut status = tokio::time::interval(Duration::from_secs(1));
     let mut check = tokio::time::interval(Duration::from_millis(20));
@@ -452,7 +680,8 @@ async fn cmd_play(
                         run_console(&s.command, &server, &player);
                     }
                 }
-                if options.until_end && started && !p.playing && p.index + 1 == p.frame_count {
+                let end = p.range.map_or(p.frame_count - 1, |r| r.1);
+                if options.until_end && started && !p.playing && p.index >= end {
                     eprintln!("Played to the end.");
                     if server.stats().frames_sent == 0 {
                         eprintln!("No client received a frame.");

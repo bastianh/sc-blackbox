@@ -24,7 +24,8 @@ static POOL: LazyLock<DescriptorPool> = LazyLock::new(|| {
         .expect("the build compiled a valid descriptor set")
 });
 
-fn frame_descriptor() -> MessageDescriptor {
+/// The schema of a frame, `TelemetryStreamResponse`, for reading frames by proto path.
+pub fn frame_descriptor() -> MessageDescriptor {
     POOL.get_message_by_name("sc.game.telemetry.v1.TelemetryStreamResponse")
         .expect("the schema defines TelemetryStreamResponse")
 }

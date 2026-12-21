@@ -16,6 +16,7 @@ bb-inspect.workspace = true
 serde_json.workspace = true
 bb-record.workspace = true
 bb-replay.workspace = true
+bb-rules.workspace = true
 sc-telemetry-client.workspace = true
 sc-telemetry-proto.workspace = true
 anyhow.workspace = true

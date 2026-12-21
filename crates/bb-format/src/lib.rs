@@ -9,7 +9,9 @@
 //! - [`Recording::open`] reads a whole recording into memory; [`Info::read`] reads only its summary.
 //! - [`capture`] imports and exports the SDK capture format used by `sc-telemetry-mock`.
 //! - [`wire`] holds the pass-through gRPC codec and the service paths.
+//! - [`bookmarks`] lists and edits the bookmarks of a written recording.
 
+pub mod bookmarks;
 pub mod capture;
 mod error;
 mod frame;
@@ -18,6 +20,7 @@ mod schema;
 pub mod wire;
 mod writer;
 
+pub use bookmarks::Bookmark;
 pub use error::FormatError;
 pub use frame::Frame;
 pub use reader::{Info, Recording};

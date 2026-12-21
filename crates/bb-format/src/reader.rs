@@ -4,7 +4,8 @@ use bytes::Bytes;
 use rusqlite::{Connection, OpenFlags};
 
 use crate::{
-    schema::APPLICATION_ID, ActionsSnapshot, FormatError, Frame, Marker, Meta, FORMAT_VERSION,
+    schema::APPLICATION_ID, ActionsSnapshot, Bookmark, FormatError, Frame, Marker, Meta,
+    FORMAT_VERSION,
 };
 
 fn open(path: &Path) -> Result<Connection, FormatError> {
@@ -53,6 +54,8 @@ pub struct Recording {
     pub frames: Vec<Frame>,
     pub markers: Vec<Marker>,
     pub actions: Vec<ActionsSnapshot>,
+    /// By start time.
+    pub bookmarks: Vec<Bookmark>,
 }
 
 impl Recording {
@@ -108,12 +111,14 @@ impl Recording {
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
+        let bookmarks = crate::bookmarks::read_all(&conn)?;
 
         Ok(Self {
             meta,
             frames,
             markers,
             actions,
+            bookmarks,
         })
     }
 

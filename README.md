@@ -9,7 +9,7 @@ it connects to the game, so you can develop and test it without running the game
 Terms: free, non-commercial use only. Recordings contain your player data (name, location,
 balance); keep them to yourself unless you remove it.
 
-Status: M0 spike. See [PLAN.md](PLAN.md).
+Status: M3 (bookmarks) done. See [PLAN.md](PLAN.md).
 
 ## What works
 
@@ -18,6 +18,11 @@ Status: M0 spike. See [PLAN.md](PLAN.md).
 - **Replay** through `GameTelemetryService` on any address, with the passphrase check, the
   recorded action list, and a log of `TriggerGameAction` calls (logged only, never sent to a game).
   Play, pause, seek, step, speed and loop. All clients share one playhead.
+- **Fake game** faults for testing a client's error handling: disconnects, outages, stalls,
+  corrupt frames, passphrase changes, lockouts, frame loss and jitter.
+- **Bookmarks**: points and ranges, by hand, by global hotkey while you play, or from rules
+  (TOML) that run live or over older recordings. Play or loop just one range.
+- **Instant replay**: keep the last minutes in memory and save them when something happens.
 - **Convert** to and from SDK capture files (`sc_telemetry_mock::capture`).
 
 ## Layout
@@ -27,6 +32,7 @@ Status: M0 spike. See [PLAN.md](PLAN.md).
 | `crates/bb-format` | `.bbrec` format: one SQLite file, zstd chunks of raw frames. SDK capture import and export. |
 | `crates/bb-record` | Recorder. |
 | `crates/bb-replay` | Playback clock and replay server. |
+| `crates/bb-rules` | Auto-bookmark rule engine. |
 | `crates/bb-cli` | The `bb` command. |
 | `app/` | Tauri 2 + Svelte 5 app. |
 
@@ -78,6 +84,24 @@ bb play session.bbrec --addr 127.0.0.1:2950 --wait-for-client --until-end `
 It exits with code 3 if no client received a frame; `replay.json` has the client list and every
 trigger call with its answer.
 
+### Bookmarks and rules
+
+```
+bb bookmarks x.bbrec                          # list (--json for scripts)
+bb bookmarks x.bbrec add 1:23.5 --label "crash"
+bb bookmarks x.bbrec add 2:00 --to 2:45 --label "dogfight" --color "#ff7b72"
+bb bookmarks x.bbrec delete 4
+bb rules --example > rules.toml               # every option, explained
+bb rules x.bbrec --rules rules.toml --dry-run # show what the rules find
+bb rules x.bbrec --rules rules.toml           # replace the bookmarks rules made before
+bb play x.bbrec --bookmark dogfight --loop    # or --range 2:00-2:45
+```
+
+`bb record --rules rules.toml` bookmarks while recording. `bb record --replay 5m` keeps the
+last five minutes in memory (with `-o` it also writes the whole session; without, only what you
+save). While it runs, type `mark [label]`, `range [label]` (again to end it), or
+`save [file]`. Saved replays go to `--replay-dir` as `replay-<UTC time>.bbrec`.
+
 Other commands: `bb info [--frames]`, `bb frame x.bbrec 100 [--catalog | --overview]`,
 `bb import <capture.pb> -o x.bbrec`, `bb export x.bbrec -o capture.pb`.
 
@@ -94,6 +118,10 @@ cd app
 npm install
 npx tauri dev
 ```
+
+Global hotkeys (configurable under **Hotkeys** in the record card) work while the game has
+focus: Ctrl+Alt+B bookmarks, Ctrl+Alt+R starts and ends a range, Ctrl+Alt+S saves the instant
+replay. In a recording: `B` bookmarks the playhead, `I` and `O` select, `Esc` clears.
 
 ## Tests
 

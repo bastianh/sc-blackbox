@@ -8,6 +8,7 @@ description = "Records the raw telemetry stream of the game into a .bbrec file."
 
 [dependencies]
 bb-format.workspace = true
+bb-rules.workspace = true
 sc-telemetry-client.workspace = true
 sc-telemetry-proto.workspace = true
 bytes.workspace = true

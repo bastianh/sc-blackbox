@@ -33,6 +33,7 @@ async fn records_every_frame_of_the_mock_stream() {
             addr: mock.addr().to_string(),
             passphrase: Passphrase::parse("secret").unwrap(),
             reconnect: false,
+            ..RecordOptions::default()
         },
         writer,
         CancellationToken::new(),
@@ -89,6 +90,7 @@ async fn game_like_sequence_steps_are_normal_and_only_a_reset_is_marked() {
             addr: mock.addr().to_string(),
             passphrase: None,
             reconnect: false,
+            ..RecordOptions::default()
         },
         writer,
         CancellationToken::new(),
@@ -127,6 +129,7 @@ async fn a_wrong_passphrase_stops_the_recorder() {
                 addr: mock.addr().to_string(),
                 passphrase: Passphrase::parse("wrong").unwrap(),
                 reconnect: true,
+                ..RecordOptions::default()
             },
             writer,
             CancellationToken::new(),
@@ -157,6 +160,7 @@ async fn stop_ends_a_live_recording() {
             addr: mock.addr().to_string(),
             passphrase: None,
             reconnect: true,
+            ..RecordOptions::default()
         },
         writer,
         stop.clone(),

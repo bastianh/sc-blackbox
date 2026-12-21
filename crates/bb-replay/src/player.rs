@@ -107,6 +107,11 @@ pub struct PlayState {
     pub frames_sent: u64,
     /// The `sequence` of the last frame sent, after rewriting.
     pub sent_sequence: u64,
+    /// Frames to play, first and last index, when playback is limited to a range. Playing
+    /// stops at its end, or starts again at its start when looping.
+    pub range: Option<(usize, usize)>,
+    /// The receive times of the range's first and last frames.
+    pub range_us: Option<(u64, u64)>,
 }
 
 impl Default for PlayState {
@@ -125,6 +130,8 @@ impl Default for PlayState {
             primable_frames: 0,
             frames_sent: 0,
             sent_sequence: 0,
+            range: None,
+            range_us: None,
         }
     }
 }
@@ -146,6 +153,9 @@ pub enum Command {
     Timing(Timing),
     HeaderMode(HeaderMode),
     Prime(bool),
+    /// Play only the frames received from the first to the second time (in either order), or
+    /// the whole recording with `None`. Moves the playhead to the range's start if it is outside.
+    Range(Option<(u64, u64)>),
 }
 
 /// The playback clock of one recording. Dropping it stops the clock.
@@ -244,14 +254,28 @@ impl Clock {
         self.frames.len() - 1
     }
 
+    /// The first frame playback goes back to.
+    fn start(&self) -> usize {
+        self.s.range.map_or(0, |r| r.0)
+    }
+
+    /// The frame playback stops or loops at.
+    fn end(&self) -> usize {
+        self.s.range.map_or(self.last(), |r| r.1)
+    }
+
+    fn index_at(&self, t_us: u64) -> usize {
+        self.frames.partition_point(|f| f.t_us <= t_us).saturating_sub(1)
+    }
+
     /// The wait after sending frame `index` while playing.
     fn interval(&self, index: usize) -> Duration {
         let speed = self.s.speed.max(0.01);
         match self.s.timing {
             Timing::FixedMs(ms) => Duration::from_millis(u64::from(ms.max(1))).div_f64(speed),
             Timing::Recorded => {
-                if index >= self.last() {
-                    // Loop back without waiting out a gap to frame 0.
+                if index >= self.end() {
+                    // Loop back without waiting out a gap to the start.
                     return IDLE_INTERVAL.div_f64(speed);
                 }
                 let us = self.frames[index + 1].t_us.saturating_sub(self.frames[index].t_us);
@@ -351,10 +375,10 @@ impl Clock {
             tokio::select! {
                 _ = sleep_until(deadline) => {
                     if self.s.playing && sent_current {
-                        if self.s.index < self.last() {
+                        if self.s.index < self.end() {
                             self.s.index += 1;
                         } else if self.s.looping {
-                            self.jump_to(0);
+                            self.jump_to(self.start());
                         } else {
                             self.s.playing = false;
                         }
@@ -380,8 +404,8 @@ impl Clock {
                         Command::Play => {
                             if !self.s.playing {
                                 self.s.playing = true;
-                                if self.s.index == self.last() && !self.s.looping {
-                                    self.jump_to(0);
+                                if self.s.index >= self.end() && !self.s.looping {
+                                    self.jump_to(self.start());
                                     sent_current = false;
                                     deadline = Instant::now();
                                 } else if sent_current {
@@ -399,8 +423,7 @@ impl Clock {
                             deadline = Instant::now();
                         }
                         Command::SeekTime(t_us) => {
-                            let index = self.frames.partition_point(|f| f.t_us <= t_us).saturating_sub(1);
-                            self.jump_to(index);
+                            self.jump_to(self.index_at(t_us));
                             sent_current = false;
                             deadline = Instant::now();
                         }
@@ -422,6 +445,23 @@ impl Clock {
                             self.s.header_mode = mode;
                         }
                         Command::Prime(prime) => self.s.prime = prime,
+                        Command::Range(range) => {
+                            self.s.range = range.map(|(a, b)| {
+                                let (a, b) = (self.index_at(a.min(b)), self.index_at(a.max(b)));
+                                (a, b.max(a))
+                            });
+                            self.s.range_us = self
+                                .s
+                                .range
+                                .map(|(a, b)| (self.frames[a].t_us, self.frames[b].t_us));
+                            if let Some((a, b)) = self.s.range {
+                                if !(a..=b).contains(&self.s.index) {
+                                    self.jump_to(a);
+                                    sent_current = false;
+                                    deadline = Instant::now();
+                                }
+                            }
+                        }
                     }
                     self.s.t_us = self.frames[self.s.index].t_us;
                     self.state_tx.send_replace(self.s.clone());

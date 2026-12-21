@@ -322,3 +322,24 @@ button.link.inline-link {
   padding: 2px 0;
   border-bottom: 1px solid var(--border);
 }
+
+input.narrow {
+  width: 5em;
+}
+input.grow {
+  flex: 1;
+  min-width: 10em;
+}
+.sep {
+  width: 1px;
+  height: 18px;
+  background: var(--border);
+  margin: 0 4px;
+}
+.hotkeys {
+  margin-top: 10px;
+}
+.hotkeys summary {
+  cursor: pointer;
+  color: var(--muted);
+}

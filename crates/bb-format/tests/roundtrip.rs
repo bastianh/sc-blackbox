@@ -132,3 +132,51 @@ fn sdk_captures_round_trip_and_stay_compatible_with_the_mock() {
     assert_eq!(back[4].t_us, 200_000);
     std::fs::remove_file(&path).ok();
 }
+
+#[test]
+fn bookmarks_are_written_listed_edited_and_replaced_by_source() {
+    use bb_format::{bookmarks, Bookmark};
+
+    let path = temp_path("bookmarks.bbrec");
+    let mut writer = Writer::create(&path, &Meta::new()).expect("create");
+    for f in frames(40) {
+        writer.push_frame(f).expect("frame");
+    }
+    writer
+        .add_bookmark(&Bookmark::point(500_000, "hotkey mark", bookmarks::source::HOTKEY))
+        .expect("bookmark");
+    writer.finish().expect("finish");
+
+    let added = bookmarks::add(&path, &Bookmark::range(1_500_000, 1_000_000, "fight", "manual")).unwrap();
+    assert_eq!((added.t_start_us, added.t_end_us), (1_000_000, Some(1_500_000)), "ends in order");
+    bookmarks::add(&path, &Bookmark::point(200_000, "old rule hit", bookmarks::source::rule("died"))).unwrap();
+    bookmarks::add(&path, &Bookmark::point(300_000, "other rule", bookmarks::source::rule("other"))).unwrap();
+
+    let all = bookmarks::list(&path).unwrap();
+    assert_eq!(all.iter().map(|b| b.t_start_us).collect::<Vec<_>>(), [200_000, 300_000, 500_000, 1_000_000]);
+    assert_eq!(Info::read(&path).unwrap().bookmarks, 4);
+
+    let mut edited = added.clone();
+    edited.label = "dogfight".into();
+    edited.note = "two ships".into();
+    edited.color = Some("#ff7b72".into());
+    bookmarks::update(&path, &edited).unwrap();
+    let rec = Recording::open(&path).unwrap();
+    assert_eq!(rec.bookmarks.iter().find(|b| b.id == added.id), Some(&edited));
+
+    // Running the rule "died" again replaces only its own bookmarks.
+    let deleted = bookmarks::replace_sources(
+        &path,
+        &[bookmarks::source::rule("died")],
+        &[Bookmark::point(800_000, "new rule hit", bookmarks::source::rule("died"))],
+    )
+    .unwrap();
+    assert_eq!(deleted, 1);
+    let labels: Vec<String> = bookmarks::list(&path).unwrap().into_iter().map(|b| b.label).collect();
+    assert_eq!(labels, ["other rule", "hotkey mark", "new rule hit", "dogfight"]);
+
+    assert!(bookmarks::delete(&path, added.id).unwrap());
+    assert!(!bookmarks::delete(&path, added.id).unwrap());
+    assert!(bookmarks::update(&path, &edited).is_err(), "it is gone");
+    let _ = std::fs::remove_file(&path);
+}

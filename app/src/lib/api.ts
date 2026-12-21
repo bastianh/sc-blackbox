@@ -42,6 +42,17 @@ export interface Overview {
   fields: FieldInfo[];
 }
 
+/// A point (t_end_us null) or range of a recording. `source` is "manual", "hotkey" or "rule:<name>".
+export interface Bookmark {
+  id: number;
+  t_start_us: number;
+  t_end_us: number | null;
+  label: string;
+  color: string | null;
+  note: string;
+  source: string;
+}
+
 export interface RecordingInfo {
   path: string;
   frames: number;
@@ -49,7 +60,25 @@ export interface RecordingInfo {
   meta: Record<string, string>;
   markers: MarkerInfo[];
   actions: number;
+  bookmarks: Bookmark[];
   overview: Overview;
+}
+
+export interface RulesRun {
+  found: number;
+  replaced: number;
+  bookmarks: Bookmark[];
+}
+
+export interface Hotkeys {
+  mark: string;
+  range: string;
+  save: string;
+}
+
+export interface HotkeyEvent {
+  ok: boolean;
+  message: string;
 }
 
 export interface Reading {
@@ -95,6 +124,8 @@ export interface PlayState {
   primable_frames: number;
   frames_sent: number;
   sent_sequence: number;
+  range: [number, number] | null;
+  range_us: [number, number] | null;
 }
 
 export type ActionStatus =
@@ -175,7 +206,7 @@ export interface ServerStats {
 }
 
 export interface RecorderStatus {
-  path: string;
+  path: string | null;
   state: "Connecting" | "Streaming" | "Retrying" | "Unauthenticated" | "Stopped";
   frames: number;
   bytes: number;
@@ -185,6 +216,11 @@ export interface RecorderStatus {
   disconnects: number;
   last_sequence: number;
   last_error: string | null;
+  rules: number;
+  bookmarks: number;
+  last_bookmark: [string, number] | null;
+  range_open_since_us: number | null;
+  replay_us: number | null;
 }
 
 export interface Status {
@@ -194,7 +230,7 @@ export interface Status {
 }
 
 export interface RecordSummary {
-  path: string;
+  path: string | null;
   frames: number;
   duration_us: number;
   raw_bytes: number;
@@ -211,7 +247,8 @@ export type Transport =
   | { kind: "loop"; value: boolean }
   | { kind: "timing"; value: Timing }
   | { kind: "headerMode"; value: HeaderMode }
-  | { kind: "prime"; value: boolean };
+  | { kind: "prime"; value: boolean }
+  | { kind: "range"; value: [number, number] | null };
 
 export const api = {
   openRecording: (path: string) => invoke<RecordingInfo>("open_recording", { path }),
@@ -219,6 +256,12 @@ export const api = {
   frameDetail: (index: number) => invoke<FrameDetail>("frame_detail", { index }),
   series: (ids: string[], maxPoints: number) => invoke<Series>("series", { ids, maxPoints }),
   transport: (command: Transport) => invoke<void>("transport", { command }),
+  bookmarkAdd: (bookmark: Bookmark) => invoke<Bookmark[]>("bookmark_add", { bookmark }),
+  bookmarkUpdate: (bookmark: Bookmark) => invoke<Bookmark[]>("bookmark_update", { bookmark }),
+  bookmarkDelete: (id: number) => invoke<Bookmark[]>("bookmark_delete", { id }),
+  rulesExample: () => invoke<string>("rules_example"),
+  rulesCheck: (text: string) => invoke<string[]>("rules_check", { text }),
+  rulesRun: (text: string) => invoke<RulesRun>("rules_run", { text }),
   serverStart: (addr: string, passphrase: string | null) =>
     invoke<ServerStats>("server_start", { addr, passphrase }),
   serverStop: () => invoke<void>("server_stop"),
@@ -231,10 +274,18 @@ export const api = {
     addr: string;
     passphrase: string | null;
     remember: boolean;
-    path: string;
+    path: string | null;
     gameVersion: string | null;
     note: string | null;
+    rules: string | null;
+    replayMinutes: number | null;
   }) => invoke<void>("record_start", args),
   recordStop: () => invoke<RecordSummary>("record_stop"),
+  recordMark: (label: string) => invoke<Bookmark>("record_mark", { label }),
+  recordRange: (label: string) => invoke<Bookmark | null>("record_range", { label }),
+  replaySave: (path: string | null, name: string | null) =>
+    invoke<RecordSummary>("replay_save", { path, name }),
+  hotkeysSet: (hotkeys: Hotkeys, replayDir: string | null) =>
+    invoke<string[]>("hotkeys_set", { hotkeys, replayDir }),
   status: () => invoke<Status>("status"),
 };

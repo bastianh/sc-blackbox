@@ -1,0 +1,86 @@
+# Auto-bookmark rules for sc-blackbox.
+#
+# Each [[rule]] makes bookmarks where its condition holds: a point where it becomes true, or
+# with `range = true` a range for as long as it stays true. The same rules run live while
+# recording and over finished recordings.
+#
+# Conditions (one per rule; combine them with all = [...], any = [...] or not = {...}):
+#   event   = "ACTOR_DEAD"        a game event: ACTOR_SPAWN, ACTOR_DEAD, ACTOR_ENTER_SEAT,
+#                                 ACTOR_LEAVE_SEAT, ACTOR_RESPAWN, ACTOR_DOWNED
+#   marker  = "stall"             a stream marker: connected, disconnected, unauthenticated,
+#                                 sequence_reset, stall, undecodable, note
+#   present = "vehicle"           a part of the frame is there (a proto path, such as game.debug)
+#   field   = "g_current"         a catalog id (as the Telemetry Viewer shows) or a proto path
+#                                 (such as vehicle.state.name), with one of:
+#     equals = "TRAVELING" / not_equals = ...   text, enum member, number or true/false
+#     above = 6 / below = 30      in display units, with optional hysteresis = 1
+#     changes = true              the value differs from the previous frame's
+#
+# Options: label ("{value}" is the value that made the bookmark), color, range,
+# cooldown (points: none closer than this), min_duration and join_within (ranges),
+# enabled = false. Durations: "500ms", "2s", "1m", or a number of milliseconds.
+
+[[rule]]
+name = "Died"
+event = "ACTOR_DEAD"
+color = "#ff7b72"
+
+[[rule]]
+name = "Downed"
+event = "ACTOR_DOWNED"
+color = "#f0b429"
+
+[[rule]]
+name = "Quantum travel"
+field = "qt_state"
+equals = "TRAVELING"
+range = true
+color = "#d2a8ff"
+
+[[rule]]
+name = "In a vehicle"
+present = "vehicle"
+range = true
+join_within = "2s"
+color = "#4fb3ff"
+
+[[rule]]
+name = "Location"
+field = "location"
+changes = true
+label = "{value}"
+color = "#56d4dd"
+
+[[rule]]
+name = "High G"
+field = "g_current"
+above = 6
+hysteresis = 1
+range = true
+min_duration = "300ms"
+color = "#f0b429"
+
+[[rule]]
+name = "Low health"
+field = "health"
+below = 30
+hysteresis = 5
+range = true
+color = "#ff7b72"
+
+[[rule]]
+name = "Menu open in a vehicle"
+range = true
+all = [{ present = "vehicle" }, { field = "game.menu_open", equals = true }]
+enabled = false
+
+[[rule]]
+name = "Stream stall"
+marker = "stall"
+cooldown = "5s"
+color = "#8b949e"
+
+[[rule]]
+name = "Disconnect"
+marker = "disconnected"
+color = "#8b949e"

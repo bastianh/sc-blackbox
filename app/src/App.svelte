@@ -1,14 +1,19 @@
 <script lang="ts">
+  import { listen } from "@tauri-apps/api/event";
   import { open, save } from "@tauri-apps/plugin-dialog";
   import {
     api,
+    type Bookmark,
     type FrameDetail,
+    type HotkeyEvent,
+    type Hotkeys,
     type HeaderMode,
     type RecordingInfo,
     type Series,
     type Status,
     type Transport,
   } from "./lib/api";
+  import Bookmarks from "./lib/Bookmarks.svelte";
   import Chart from "./lib/Chart.svelte";
   import FakeGame from "./lib/FakeGame.svelte";
   import { formatBytes, formatTime } from "./lib/format";
@@ -18,6 +23,14 @@
   const FILTERS = [{ name: "Recording", extensions: ["bbrec"] }];
   const COLORS = ["#4fb3ff", "#f0b429", "#3fb950", "#ff7b72", "#d2a8ff", "#56d4dd"];
   const PINNED_KEY = "bb.pinned";
+  const DEFAULT_HOTKEYS: Hotkeys = { mark: "Ctrl+Alt+B", range: "Ctrl+Alt+R", save: "Ctrl+Alt+S" };
+  const stored = <T,>(key: string, fallback: T): T => {
+    try {
+      return (JSON.parse(localStorage.getItem(key) ?? "null") as T) ?? fallback;
+    } catch {
+      return fallback;
+    }
+  };
   const SERIES_POINTS = 2000;
 
   let status = $state<Status>({ player: null, server: null, recorder: null });
@@ -33,6 +46,18 @@
   let recSaved = $state(false);
   let recGameVersion = $state("");
   let recNote = $state("");
+  let replayMinutes = $state<number>(stored("bb.replayMinutes", 5));
+  let liveLabel = $state("");
+
+  // Bookmarks, rules and hotkeys
+  let bookmarks = $state<Bookmark[]>([]);
+  let selection = $state<[number, number | null] | null>(null);
+  let rulesText = $state<string>(stored("bb.rules", ""));
+  let rulesLive = $state<boolean>(stored("bb.rulesLive", false));
+  let hotkeys = $state<Hotkeys>(stored("bb.hotkeys", DEFAULT_HOTKEYS));
+  let replayDir = $state<string>(stored("bb.replayDir", ""));
+  let hotkeyProblems = $state<string[]>([]);
+  let bookmarksPanel: ReturnType<typeof Bookmarks> | undefined = $state();
 
   // Server form
   let srvAddr = $state("127.0.0.1:2942");
@@ -81,6 +106,21 @@
     api.startupFile().then((path) => {
       if (path) openFile(path);
     });
+    if (!rulesText.trim()) api.rulesExample().then((text) => (rulesText = text));
+    applyHotkeys();
+    const unlisten = listen<HotkeyEvent>("hotkey", (e) => {
+      if (e.payload.ok) notice = e.payload.message;
+      else error = e.payload.message;
+    });
+    return () => {
+      unlisten.then((stop) => stop());
+    };
+  });
+
+  $effect(() => {
+    localStorage.setItem("bb.rules", JSON.stringify(rulesText));
+    localStorage.setItem("bb.rulesLive", JSON.stringify(rulesLive));
+    localStorage.setItem("bb.replayMinutes", JSON.stringify(replayMinutes));
   });
 
   // The inspector follows the playhead. One request at a time; the newest index wins.
@@ -147,6 +187,8 @@
     detail = null;
     series = null;
     recording = info;
+    bookmarks = info.bookmarks;
+    selection = null;
     if (!pinned.some((id) => info.overview.fields.some((f) => f.id === id))) {
       // Nothing pinned that this recording has: chart a few measurements that move.
       pinned = info.overview.fields
@@ -158,9 +200,12 @@
 
   const transport = (command: Transport) => run(() => api.transport(command));
 
-  async function startRecording() {
-    const path = await save({ filters: FILTERS, defaultPath: defaultFileName() });
-    if (!path) return;
+  async function startRecording(toFile: boolean) {
+    let path: string | null = null;
+    if (toFile) {
+      path = await save({ filters: FILTERS, defaultPath: defaultFileName() });
+      if (!path) return;
+    }
     notice = null;
     const typed = recPassphrase.trim() || null;
     const ok = await run(() =>
@@ -171,6 +216,8 @@
         path,
         gameVersion: recGameVersion.trim() || null,
         note: recNote.trim() || null,
+        rules: rulesLive && rulesText.trim() ? rulesText : null,
+        replayMinutes: replayMinutes > 0 ? replayMinutes : null,
       }),
     );
     if (ok !== undefined && typed) {
@@ -186,20 +233,81 @@
 
   async function stopRecording() {
     const summary = await run(() => api.recordStop());
-    if (summary) {
+    if (summary?.path) {
       notice = `Saved ${summary.frames} frames (${formatTime(summary.duration_us)}, ${formatBytes(
         summary.stored_bytes,
       )}) to ${summary.path}.`;
       await openFile(summary.path);
+    } else if (summary) {
+      notice = `Stopped after ${summary.frames} frames. Nothing was written: instant replay only.`;
     }
   }
 
-  function defaultFileName() {
+  async function liveMark() {
+    const b = await run(() => api.recordMark(liveLabel));
+    if (b) notice = `Bookmark "${b.label}" at ${formatTime(b.t_start_us)}.`;
+  }
+
+  async function liveRange() {
+    const b = await run(() => api.recordRange(liveLabel));
+    if (b) notice = `Range "${b.label}" ${formatTime(b.t_start_us)} – ${formatTime(b.t_end_us ?? 0)}.`;
+  }
+
+  async function saveReplay(ask: boolean) {
+    let path: string | null = null;
+    if (ask) {
+      path = await save({ filters: FILTERS, defaultPath: defaultFileName("replay") });
+      if (!path) return;
+    }
+    const summary = await run(() => api.replaySave(path, path ? null : defaultFileName("replay")));
+    if (summary) {
+      notice = `Saved the last ${formatTime(summary.duration_us)} (${summary.frames} frames) to ${summary.path}.`;
+    }
+  }
+
+  async function applyHotkeys() {
+    localStorage.setItem("bb.hotkeys", JSON.stringify(hotkeys));
+    localStorage.setItem("bb.replayDir", JSON.stringify(replayDir));
+    try {
+      hotkeyProblems = await api.hotkeysSet(hotkeys, replayDir.trim() || null);
+    } catch (e) {
+      hotkeyProblems = [String(e)];
+    }
+  }
+
+  function playBookmark(b: Bookmark) {
+    if (b.t_end_us === null) {
+      transport({ kind: "seekTime", value: b.t_start_us });
+      return;
+    }
+    transport({ kind: "range", value: [b.t_start_us, b.t_end_us] });
+    transport({ kind: "loop", value: true });
+    transport({ kind: "play" });
+  }
+
+  function loopSelection() {
+    if (!selection || selection[1] === null) return;
+    transport({ kind: "range", value: [selection[0], selection[1]] });
+    transport({ kind: "loop", value: true });
+    transport({ kind: "play" });
+  }
+
+  function markIn() {
+    if (player) selection = [player.t_us, null];
+  }
+
+  function markOut() {
+    if (!player) return;
+    const start = selection ? selection[0] : 0;
+    selection = [Math.min(start, player.t_us), Math.max(start, player.t_us)];
+  }
+
+  function defaultFileName(prefix = "session") {
     const d = new Date();
     const pad = (n: number) => String(n).padStart(2, "0");
-    return `session-${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(
+    return `${prefix}-${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(
       d.getHours(),
-    )}${pad(d.getMinutes())}.bbrec`;
+    )}${pad(d.getMinutes())}${pad(d.getSeconds())}.bbrec`;
   }
 
   const startServer = () =>
@@ -222,7 +330,7 @@
 
   function onKey(e: KeyboardEvent) {
     const tag = (e.target as HTMLElement)?.tagName;
-    if (!player || tag === "INPUT" || tag === "SELECT") return;
+    if (!player || tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return;
     if (e.key === " ") {
       e.preventDefault();
       transport({ kind: player.playing ? "pause" : "play" });
@@ -234,6 +342,14 @@
       transport({ kind: "seek", value: 0 });
     } else if (e.key === "End") {
       transport({ kind: "seek", value: player.frame_count - 1 });
+    } else if (e.key === "b" || e.key === "B") {
+      bookmarksPanel?.addPoint();
+    } else if (e.key === "i" || e.key === "I") {
+      markIn();
+    } else if (e.key === "o" || e.key === "O") {
+      markOut();
+    } else if (e.key === "Escape") {
+      selection = null;
     }
   }
 </script>
@@ -275,12 +391,29 @@
         </label>
         <label>Game version <input bind:value={recGameVersion} disabled={recorderActive} placeholder="optional" /></label>
         <label>Note <input bind:value={recNote} disabled={recorderActive} placeholder="optional" /></label>
+        <label>
+          Instant replay
+          <span class="row">
+            <input type="number" min="0" max="120" step="1" class="narrow" bind:value={replayMinutes} disabled={recorderActive} />
+            <span class="muted">minutes kept in memory (0: off)</span>
+          </span>
+        </label>
+        <label class="inline">
+          <input type="checkbox" bind:checked={rulesLive} disabled={recorderActive} /> Run bookmark rules while recording
+        </label>
       </div>
       <div class="row">
         {#if recorderActive}
           <button class="danger" onclick={stopRecording}>Stop recording</button>
         {:else}
-          <button class="primary" onclick={startRecording} disabled={!recPassphrase.trim() && !recSaved}>Record…</button>
+          <button class="primary" onclick={() => startRecording(true)} disabled={!recPassphrase.trim() && !recSaved}>Record…</button>
+          <button
+            onclick={() => startRecording(false)}
+            disabled={(!recPassphrase.trim() && !recSaved) || !(replayMinutes > 0)}
+            title="Keep only the last minutes in memory; save them when something happens"
+          >
+            Instant replay only
+          </button>
           {#if recPassphrase.trim()}
             <label class="inline"><input type="checkbox" bind:checked={recRemember} /> Remember in the system keychain</label>
           {:else if recSaved}
@@ -298,12 +431,49 @@
           {#if recorder.stalls}<span class="warn">{recorder.stalls} stalls</span>{/if}
           {#if recorder.sequence_resets}<span class="warn">{recorder.sequence_resets} sequence resets</span>{/if}
           {#if recorder.disconnects}<span class="warn">{recorder.disconnects} disconnects</span>{/if}
+          {#if recorder.rules}<span>{recorder.rules} rules</span>{/if}
+          <span>{recorder.bookmarks} bookmarks</span>
+          {#if recorder.replay_us !== null}<span>replay {formatTime(recorder.replay_us)}</span>{/if}
+          {#if recorder.range_open_since_us !== null}<span class="warn">range open since {formatTime(recorder.range_open_since_us)}</span>{/if}
         </div>
+        {#if recorder.last_bookmark}
+          <p class="muted">Last bookmark: “{recorder.last_bookmark[0]}” at {formatTime(recorder.last_bookmark[1])}</p>
+        {/if}
+        {#if recorderActive}
+          <div class="row">
+            <input class="grow" bind:value={liveLabel} placeholder="Label for the next bookmark (optional)" />
+            <button onclick={liveMark} title="Hotkey: {hotkeys.mark}">Bookmark</button>
+            <button onclick={liveRange} title="Hotkey: {hotkeys.range}">
+              {recorder.range_open_since_us !== null ? "End range" : "Start range"}
+            </button>
+            {#if recorder.replay_us !== null}
+              <button onclick={() => saveReplay(false)} title="Hotkey: {hotkeys.save}. Saves to the replay folder.">Save replay</button>
+              <button class="link" onclick={() => saveReplay(true)}>Save as…</button>
+            {/if}
+          </div>
+        {/if}
       {/if}
       {#if recorder?.last_error}<p class="muted">{recorder.last_error}</p>{/if}
       {#if recorder && !recorderActive}
         <button class="link" onclick={stopRecording}>Finish and open the recording</button>
       {/if}
+      <details class="hotkeys">
+        <summary>Hotkeys, also while the game has focus</summary>
+        <div class="grid">
+          <label>Bookmark <input bind:value={hotkeys.mark} placeholder="off" /></label>
+          <label>Start / end range <input bind:value={hotkeys.range} placeholder="off" /></label>
+          <label>Save instant replay <input bind:value={hotkeys.save} placeholder="off" /></label>
+          <label>
+            Replay folder
+            <input bind:value={replayDir} placeholder="next to the recording, or Documents\sc-blackbox" />
+          </label>
+        </div>
+        <div class="row">
+          <button onclick={applyHotkeys}>Apply</button>
+          <span class="muted">Such as Ctrl+Alt+B or Shift+F9. Leave a field empty to turn it off.</span>
+        </div>
+        {#each hotkeyProblems as p}<p class="warn">{p}</p>{/each}
+      </details>
     </section>
 
     <section class="card">
@@ -367,9 +537,13 @@
         events={recording.overview.events}
         markers={recording.markers}
         triggers={status.server?.triggers ?? []}
+        {bookmarks}
+        {selection}
+        range={player.range_us}
         duration_us={player.duration_us}
         t_us={player.t_us}
         onseek={(t) => transport({ kind: "seekTime", value: t })}
+        onbookmark={(b) => transport({ kind: "seekTime", value: b.t_start_us })}
       />
 
       <div class="row transport">
@@ -402,6 +576,20 @@
           />
           Loop
         </label>
+        <span class="sep"></span>
+        <button class="small" onclick={markIn} title="Selection start (I)">In</button>
+        <button class="small" onclick={markOut} title="Selection end (O)">Out</button>
+        {#if selection}
+          <span class="muted">
+            {formatTime(selection[0])}{selection[1] !== null ? ` – ${formatTime(selection[1])}` : " – …"}
+          </span>
+          <button class="small" onclick={loopSelection} disabled={selection[1] === null}>Loop selection</button>
+          <button class="small link" onclick={() => (selection = null)} title="Esc">Clear</button>
+        {/if}
+        {#if player.range_us}
+          <span class="state state-streaming">Playing {formatTime(player.range_us[0])} – {formatTime(player.range_us[1])} only</span>
+          <button class="small" onclick={() => transport({ kind: "range", value: null })}>Play all</button>
+        {/if}
       </div>
 
       <div class="row output">
@@ -448,6 +636,24 @@
       </div>
     {/if}
   </section>
+
+  {#if recording && player}
+    <section class="card">
+      <Bookmarks
+        bind:this={bookmarksPanel}
+        {bookmarks}
+        t_us={player.t_us}
+        {selection}
+        bind:rulesText
+        bind:rulesLive
+        onchange={(list) => (bookmarks = list)}
+        onseek={(t) => transport({ kind: "seekTime", value: t })}
+        onplay={playBookmark}
+        onclearselection={() => (selection = null)}
+        onerror={(e) => (error = e)}
+      />
+    </section>
+  {/if}
 
   {#if recording}
     <div class="workspace">

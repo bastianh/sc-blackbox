@@ -43,9 +43,9 @@ Game :2942 ──gRPC──► Recorder ──► .bbrec ◄──► Timeline /
 | `bb-format` | `.bbrec` reader and writer, chunk index, metadata, SDK capture import and export. |
 | `bb-record` | Live capture: raw-byte stream loop, receive timestamps, stall and sequence-reset markers, reconnect markers, action list snapshot. |
 | `bb-replay` | Playback clock (play, pause, seek, speed, loop) shared by all clients, and the gRPC server. Later: fault injection, action emulation. |
-| `bb-cli` | Headless `record`, `play`, `info`, `import`, `export` for scripts and CI. |
+| `bb-cli` | Headless `record`, `play`, `info`, `frame`, `bookmarks`, `rules`, `import`, `export` for scripts and CI. |
 | `app/` | Tauri 2 shell and Svelte 5 frontend. |
-| `bb-rules` (later) | Auto-bookmark rules on field-catalog ids and proto paths. |
+| `bb-rules` | Auto-bookmark rules (TOML) on events, field-catalog ids, proto paths and stream markers. |
 | `bb-edit` (later) | Clip lists, trim, split, concatenate, exports, anonymisation. |
 
 ## Recording format (`.bbrec`, SQLite)
@@ -56,7 +56,8 @@ Game :2942 ──gRPC──► Recorder ──► .bbrec ◄──► Timeline /
   Each record inside a chunk: receive time (µs since the start), length, raw `TelemetryStreamResponse` bytes.
 - `markers(t_us, kind, detail)`: connect, disconnect, sequence gap, recorder notes.
 - `actions(t_us, data)`: `ListTriggerableActionsResponse` snapshots.
-- `bookmarks(kind, t_start_us, t_end_us, label, color, note, source)`: created now, used from M3.
+- `bookmarks(id, kind, t_start_us, t_end_us, label, color, note, source)`: points (`t_end_us` null) and
+  ranges. `source` is `manual`, `hotkey` or `rule:<name>`; running rules again replaces only `rule:` rows.
 
 WAL mode and one transaction per chunk, so a crash loses at most the last second.
 
@@ -135,10 +136,27 @@ WAL mode and one transaction per chunk, so a crash loses at most the last second
   `MockServer::replay_file`.
 
 ### M3 bookmarks
-- Manual point and range bookmarks, global hotkey while in game.
-- Rule engine (TOML): events, value changes, thresholds with hysteresis, sub-frame presence,
-  stream anomalies, range rules ("while in quantum travel"). Runs live and on older files.
-- Instant replay: keep the last N minutes in memory, save on a hotkey.
+- [x] Point and range bookmarks with label, note and color, stored in the `.bbrec`. App: a
+  Bookmarks lane on the timeline, a list to edit, delete, go to or loop a range, `B` to bookmark
+  the playhead, `I`/`O` to select, "Add selection", "Loop selection". CLI: `bb bookmarks`.
+- [x] Global hotkeys while the game has focus (`tauri-plugin-global-shortcut`, default
+  Ctrl+Alt+B bookmark, Ctrl+Alt+R start/end range, Ctrl+Alt+S save instant replay; configurable).
+  `bb record` takes `mark`, `range` and `save` on stdin instead.
+- [x] Rule engine (`bb-rules`, TOML, see `crates/bb-rules/rules.example.toml`): game events,
+  stream markers, field equals/above/below with hysteresis, `changes` (label `{value}`),
+  sub-frame `present`, `all`/`any`/`not`, on catalog ids or proto paths. Point rules fire on the
+  rising edge with a cooldown; range rules join gaps (`join_within`) and drop short ones
+  (`min_duration`). Enum values match by their short name (`TRAVELING`). Runs live while
+  recording (`bb record --rules`, app checkbox) and over files (`bb rules`, app "Run on this
+  recording").
+- [x] Playback limited to a range (`bb play --range 1:00-1:30`, `--bookmark <id|label>`, app Loop).
+- [x] Instant replay: keep the last N minutes in memory, with or without a file being written
+  (`bb record --replay 5m`, app "Instant replay only"); save on a hotkey or `save`. Saved clips
+  start at 0, carry `instant_replay`/`offset_us` meta and the bookmarks inside the window, and
+  their first frame is primed with the contract details that scrolled out of the window.
+- [ ] Rules over field catalog values that need several frames (rates, "dropped by 20 within 2 s").
+- [ ] Try the hotkeys in the real game (exclusive full screen may swallow them; borderless works
+  for most games).
 
 ### M4 editing
 - Non-destructive clip lists over immutable source recordings.

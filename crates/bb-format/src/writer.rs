@@ -7,7 +7,7 @@ use rusqlite::{params, Connection};
 
 use crate::{
     schema::{APPLICATION_ID, CREATE_TABLES},
-    FormatError, Frame, Meta, FORMAT_VERSION, SCHEMA_PACKAGE, SDK_CRATES_VERSION,
+    Bookmark, FormatError, Frame, Meta, FORMAT_VERSION, SCHEMA_PACKAGE, SDK_CRATES_VERSION,
 };
 
 /// A chunk closes when it spans this much time...
@@ -132,6 +132,11 @@ impl Writer {
             params![t_us as i64, data],
         )?;
         Ok(())
+    }
+
+    /// Adds a bookmark and returns its id.
+    pub fn add_bookmark(&mut self, bookmark: &Bookmark) -> Result<i64, FormatError> {
+        crate::bookmarks::insert(&self.conn, bookmark)
     }
 
     /// Writes the open chunk, if any, in one transaction.

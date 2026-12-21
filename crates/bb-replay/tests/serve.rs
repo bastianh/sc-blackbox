@@ -592,3 +592,40 @@ async fn seek_step_and_loop_move_the_shared_playhead() {
         .expect("looping wraps to the start")
         .unwrap();
 }
+
+#[tokio::test]
+async fn a_range_limits_playback_and_loops_inside_it() {
+    let bus = Bus::new();
+    let mut rx = bus.subscribe();
+    let player = Player::spawn(frames(20), bus);
+    let mut state = player.watch();
+
+    // 300..=600 ms is frames 6..=12; the playhead (0) is outside, so it moves to 6.
+    player.send(Command::Range(Some((600_000, 300_000))));
+    state.wait_for(|s| s.range == Some((6, 12)) && s.index == 6).await.unwrap();
+
+    player.send(Command::Speed(20.0));
+    player.send(Command::Play);
+    state.wait_for(|s| s.playing).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), state.wait_for(|s| !s.playing))
+        .await
+        .expect("playing stops at the range's end")
+        .unwrap();
+    assert_eq!(state.borrow().index, 12);
+
+    // Play again from the end: it starts over at the range's start, and looping stays inside.
+    player.send(Command::Loop(true));
+    player.send(Command::Play);
+    let mut seen = std::collections::BTreeSet::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(e)) = tokio::time::timeout(Duration::from_millis(100), rx.recv()).await {
+            seen.insert(e.index);
+        }
+    }
+    assert!(seen.contains(&6) && seen.contains(&12), "{seen:?}");
+    assert!(seen.iter().all(|i| (6..=12).contains(i) || *i == 0), "only the range plays: {seen:?}");
+
+    player.send(Command::Range(None));
+    state.wait_for(|s| s.range.is_none()).await.unwrap();
+}
