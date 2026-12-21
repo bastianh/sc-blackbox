@@ -14,7 +14,8 @@ use anyhow::{bail, Context, Result};
 use bb_format::{capture, Info, Meta, Recording, Writer};
 use bb_record::{LinkState, RecordOptions, Recorder};
 use bb_replay::{
-    ActionMode, Bus, Command, Conditions, HeaderMode, Player, ReplayServer, ServerOptions, Timing,
+    ActionMode, Bus, Command, Conditions, HeaderMode, Player, ReplayServer, ServerOptions,
+    SkipIdle, Timing,
 };
 use clap::{Parser, Subcommand};
 use prost::Message;
@@ -125,6 +126,13 @@ enum Cmd {
         /// Play only this bookmarked range (by id or label), or start at this bookmarked point.
         #[arg(long)]
         bookmark: Option<String>,
+        /// Jump over stretches where no reading changes, after playing this many seconds past
+        /// each change (1 if no number is given). Frames with events always play.
+        #[arg(long, value_name = "SECONDS", num_args = 0..=1, default_missing_value = "1")]
+        skip_idle: Option<f64>,
+        /// With --skip-idle: reading ids whose changes don't count, comma-separated (e.g. heart_rate).
+        #[arg(long, value_delimiter = ',', requires = "skip_idle")]
+        ignore: Vec<String>,
     },
     /// List, add or delete bookmarks.
     Bookmarks {
@@ -275,8 +283,13 @@ async fn main() -> Result<()> {
             summary,
             range,
             bookmark,
+            skip_idle,
+            ignore,
         } => {
             let passphrase = (!any_passphrase).then_some(passphrase);
+            if skip_idle.is_some_and(|s| !(s.is_finite() && s > 0.0)) {
+                bail!("--skip-idle takes a number of seconds above 0");
+            }
             let timing = match timing.as_str() {
                 "recorded" => Timing::Recorded,
                 ms => Timing::FixedMs(
@@ -326,6 +339,7 @@ async fn main() -> Result<()> {
                 summary,
                 range: range.as_deref().map(marks::parse_range).transpose()?,
                 bookmark,
+                skip_idle: skip_idle.map(|s| (Duration::from_secs_f64(s), ignore)),
             };
             cmd_play(&file, addr, passphrase, options).await
         }
@@ -583,6 +597,8 @@ struct PlayOptions {
     summary: Option<PathBuf>,
     range: Option<(u64, u64)>,
     bookmark: Option<String>,
+    /// How long to play after each change, and the readings that don't count.
+    skip_idle: Option<(Duration, Vec<String>)>,
 }
 
 async fn cmd_play(
@@ -612,10 +628,29 @@ async fn cmd_play(
         eprintln!("Bookmark: {}", marks::describe(b));
     }
 
+    let skip = options.skip_idle.as_ref().map(|(keep, ignore)| {
+        let contracts = bb_inspect::ContractSources::build(&rec.frames);
+        let changes = bb_inspect::change_frames(&rec.frames, &contracts, ignore);
+        let skip = SkipIdle {
+            changes: Arc::from(changes),
+            keep: *keep,
+        };
+        eprintln!(
+            "Skipping idle stretches: {} changes, {} of {} skipped per play-through.",
+            skip.changes.len(),
+            format_us(skip.skippable_us(&rec.frames, 0, rec.frames.len() - 1)),
+            format_us(rec.duration_us()),
+        );
+        skip
+    });
+
     let bus = Bus::new();
     let player = Player::spawn(Arc::new(rec.frames), bus.clone());
     for command in &options.settings {
-        player.send(*command);
+        player.send(command.clone());
+    }
+    if skip.is_some() {
+        player.send(Command::SkipIdle(skip));
     }
     if let Some((a, b)) = range {
         player.send(Command::Range(Some((a, b))));
@@ -708,10 +743,11 @@ async fn cmd_play(
                 let p = player.state();
                 let s = server.stats();
                 eprintln!(
-                    "{:>8} / {}  frame {}/{}  {}{}  clients {}{}{}{}",
+                    "{:>8} / {}  frame {}/{}  {}{}{}  clients {}{}{}{}",
                     format_us(p.t_us), format_us(p.duration_us), p.index + 1, p.frame_count,
                     if p.playing { "playing" } else { "paused" },
                     if p.looping { " loop" } else { "" },
+                    if p.skip_idle_ms.is_some() { format!("  skipped {}", format_us(p.skipped_us)) } else { String::new() },
                     s.clients,
                     if s.outage { "  OUTAGE" } else { "" },
                     if s.stalled { "  STALLED" } else { "" },

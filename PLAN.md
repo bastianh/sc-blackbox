@@ -167,6 +167,12 @@ WAL mode and one transaction per chunk, so a crash loses at most the last second
   fields to ignore (`N` / `Shift+N`), and "Play to next change", which plays at the set speed so
   clients see every frame and pauses there (`Command::PlayUntil`). `bb frame x.bbrec --changes
   [--ignore heart_rate]` lists every change.
+- [x] Skip idle: while playing, jump over stretches where nothing changes (`Command::SkipIdle`,
+  the change frames from `bb_inspect::change_frames`, events included). Plays `keep` (default
+  1 s) after each change, then lands on the frame before the next one. App: "Skip idle" in the
+  transport row, using the inspector's ignored readings; CLI: `bb play --skip-idle [s] --ignore`.
+  Decided against dropping duplicate frames from recordings: zstd already stores them at about
+  12x, and a replay with gaps would no longer behave like the game.
 - [ ] Rules over contract details (`equals`/`present` see them only in the frame that carries
   them; `changes` already works).
 

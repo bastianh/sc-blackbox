@@ -8,7 +8,8 @@
 //! - [`series`] gives the values of chosen catalog fields over time, for charts.
 //! - [`ContractSources`] and [`all_readings`] add the tracked contract (mission), which the
 //!   catalog doesn't cover, with the details the game sends only once per revision kept.
-//! - [`find_change`] finds the next frame where the readings change.
+//! - [`find_change`] finds the next frame where the readings change; [`change_frames`] lists
+//!   them all, with the frames that carry events.
 
 mod change;
 mod contract;
@@ -22,7 +23,7 @@ use sc_field_catalog::{FieldDef, Kind, Surface, Value, FIELDS};
 use sc_telemetry_proto::v1::TelemetryStreamResponse;
 use serde::Serialize;
 
-pub use change::find_change;
+pub use change::{change_frames, find_change};
 pub use contract::{all_readings, contract_readings, ContractSources};
 pub use overview::{series, EventMark, FieldInfo, Lane, Overview, Series, Span};
 

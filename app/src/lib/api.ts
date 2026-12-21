@@ -127,6 +127,14 @@ export interface PlayState {
   range: [number, number] | null;
   range_us: [number, number] | null;
   stop_at: number | null;
+  /// While skipping idle stretches: how long playing goes on after a change.
+  skip_idle_ms: number | null;
+  skipped_us: number;
+}
+
+export interface SkipSummary {
+  changes: number;
+  skippable_us: number;
 }
 
 export type ActionStatus =
@@ -260,6 +268,8 @@ export const api = {
   transport: (command: Transport) => invoke<void>("transport", { command }),
   findChange: (from: number, forward: boolean, ignore: string[]) =>
     invoke<number | null>("find_change", { from, forward, ignore }),
+  skipIdle: (keepMs: number | null, ignore: string[]) =>
+    invoke<SkipSummary | null>("skip_idle", { keepMs, ignore }),
   bookmarkAdd: (bookmark: Bookmark) => invoke<Bookmark[]>("bookmark_add", { bookmark }),
   bookmarkUpdate: (bookmark: Bookmark) => invoke<Bookmark[]>("bookmark_update", { bookmark }),
   bookmarkDelete: (id: number) => invoke<Bookmark[]>("bookmark_delete", { id }),

@@ -10,6 +10,7 @@
     type HeaderMode,
     type RecordingInfo,
     type Series,
+    type SkipSummary,
     type Status,
     type Transport,
   } from "./lib/api";
@@ -71,6 +72,10 @@
   /// Readings that "next change" doesn't count, such as values that change in every frame.
   let ignored = $state<string[]>(stored("bb.ignored", []));
   let searching = $state(false);
+  /// Jump over stretches where nothing changes while playing, keeping this many seconds after each change.
+  let skipOn = $state<boolean>(stored("bb.skipOn", false));
+  let skipKeep = $state<number>(stored("bb.skipKeep", 1));
+  let skipSummary = $state<SkipSummary | null>(null);
 
   const player = $derived(status.player);
   const recorder = $derived(status.recorder);
@@ -154,6 +159,23 @@
 
   $effect(() => {
     localStorage.setItem(PINNED_KEY, JSON.stringify(pinned));
+  });
+
+  // Skip idle follows the setting, the ignored readings and the open recording.
+  $effect(() => {
+    const keepMs = skipOn ? Math.round(skipKeep * 1000) : null;
+    const ignore = $state.snapshot(ignored);
+    localStorage.setItem("bb.skipOn", JSON.stringify(skipOn));
+    localStorage.setItem("bb.skipKeep", JSON.stringify(skipKeep));
+    if (!recording) return;
+    let alive = true;
+    api.skipIdle(keepMs, ignore).then(
+      (s) => alive && (skipSummary = s),
+      (e) => alive && (error = String(e)),
+    );
+    return () => {
+      alive = false;
+    };
   });
 
   $effect(() => {
@@ -603,6 +625,32 @@
           />
           Loop
         </label>
+        <label
+          class="inline"
+          title="While playing, jump over stretches where no reading changes. Ignored readings (in the inspector) don't count; events do. Clients see a jump, as after a seek."
+        >
+          <input type="checkbox" bind:checked={skipOn} />
+          Skip idle
+        </label>
+        {#if skipOn}
+          <select
+            value={String(skipKeep)}
+            onchange={(e) => (skipKeep = Number(e.currentTarget.value))}
+            title="How long to keep playing after each change before jumping to the next"
+          >
+            {#each [0.5, 1, 2, 5, 10] as s}
+              <option value={String(s)}>keep {s} s</option>
+            {/each}
+          </select>
+          {#if skipSummary}
+            <span
+              class="muted"
+              title="{skipSummary.changes} frames with a change or an event. Skipped so far: {formatTime(player.skipped_us)}."
+            >
+              skips {formatTime(skipSummary.skippable_us)} of {formatTime(player.duration_us)}
+            </span>
+          {/if}
+        {/if}
         <span class="sep"></span>
         <button class="small" onclick={markIn} title="Selection start (I)">In</button>
         <button class="small" onclick={markOut} title="Selection end (O)">Out</button>

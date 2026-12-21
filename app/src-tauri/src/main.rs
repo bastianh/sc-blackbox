@@ -11,7 +11,7 @@ use bb_inspect::{ContractSources, Overview, Reading, Series};
 use bb_record::{RecordOptions, Recorder};
 use bb_replay::{
     ActionMode, Bus, Command, Conditions, Fault, HeaderMode, PlayState, Player, ReplayServer,
-    ServerOptions, ServerStats, Timing,
+    ServerOptions, ServerStats, SkipIdle, Timing,
 };
 use bb_rules::RuleSet;
 use prost::Message;
@@ -235,6 +235,54 @@ async fn find_change(
 ) -> CmdResult<Option<usize>> {
     let (frames, contracts) = loaded_contracts(&state).await?;
     blocking(move || bb_inspect::find_change(&frames, &contracts, from, forward, &ignore)).await
+}
+
+#[derive(Serialize)]
+struct SkipSummary {
+    /// Frames where something changes (or that carry events).
+    changes: usize,
+    /// Recorded time that playing the whole recording would skip.
+    skippable_us: u64,
+}
+
+/// Turns skipping idle stretches on (playing `keep_ms` after each change, with the readings in
+/// `ignore` not counting) or off with `keep_ms` null.
+#[tauri::command]
+async fn skip_idle(
+    state: State<'_, AppState>,
+    keep_ms: Option<u64>,
+    ignore: Vec<String>,
+) -> CmdResult<Option<SkipSummary>> {
+    let skip = match keep_ms {
+        None => None,
+        Some(ms) => {
+            let (frames, contracts) = loaded_contracts(&state).await?;
+            let computed = Arc::clone(&frames);
+            let changes = blocking(move || bb_inspect::change_frames(&computed, &contracts, &ignore)).await?;
+            Some((frames, SkipIdle {
+                changes: Arc::from(changes),
+                keep: Duration::from_millis(ms.max(1)),
+            }))
+        }
+    };
+    let loaded = state.loaded.lock().await;
+    let loaded = loaded.as_ref().ok_or("Open a recording first.")?;
+    match skip {
+        None => {
+            loaded.player.send(Command::SkipIdle(None));
+            Ok(None)
+        }
+        // Another recording was opened meanwhile: its changes are different.
+        Some((frames, _)) if !Arc::ptr_eq(&frames, &loaded.frames) => Err("The recording changed; try again.".into()),
+        Some((frames, skip)) => {
+            let summary = SkipSummary {
+                changes: skip.changes.len(),
+                skippable_us: skip.skippable_us(&frames, 0, frames.len() - 1),
+            };
+            loaded.player.send(Command::SkipIdle(Some(skip)));
+            Ok(Some(summary))
+        }
+    }
 }
 
 #[tauri::command]
@@ -868,6 +916,7 @@ fn main() {
             startup_file,
             frame_detail,
             find_change,
+            skip_idle,
             series,
             transport,
             bookmark_add,

@@ -73,6 +73,55 @@ pub enum Timing {
     FixedMs(u32),
 }
 
+/// Jumping over stretches of a recording where nothing changes, while playing.
+///
+/// After a change (or after playback starts, seeks or loops), playing goes on for `keep` of
+/// recorded time, then jumps to the frame before the next change, so clients see the stream go
+/// on and then the change arrive as recorded. With no change left, it jumps to the end. Skipped
+/// frames never go out; the next frame is primed, as after a seek.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SkipIdle {
+    /// The frames where something changed, ascending: the caller decides what counts.
+    pub changes: Arc<[usize]>,
+    /// How long to keep playing after a change before jumping, in recorded time.
+    pub keep: Duration,
+}
+
+impl SkipIdle {
+    /// How much recorded time playing the frames `first..=last` from start to end would skip.
+    pub fn skippable_us(&self, frames: &[Frame], first: usize, last: usize) -> u64 {
+        if frames.is_empty() {
+            return 0;
+        }
+        let last = last.min(frames.len() - 1);
+        if first >= last {
+            return 0;
+        }
+        let keep = self.keep.as_micros() as u64;
+        // Each stretch starts at `first` or a change, and playing jumps to the frame before the
+        // next change, or to the end.
+        let mut starts = vec![first];
+        let mut targets = Vec::new();
+        for &c in self.changes.iter().filter(|&&c| c > first && c <= last) {
+            targets.push(c - 1);
+            starts.push(c);
+        }
+        targets.push(last);
+        starts
+            .iter()
+            .zip(&targets)
+            .map(|(&a, &target)| {
+                // The frame where the stretch has been quiet for `keep`.
+                let i = a + frames[a..=last].partition_point(|f| f.t_us - frames[a].t_us < keep);
+                if i + 1 < target {
+                    frames[target].t_us - frames[i + 1].t_us
+                } else {
+                    0
+                }
+            })
+            .sum()
+    }
+}
 /// What the replay does to each frame's header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -114,6 +163,10 @@ pub struct PlayState {
     pub range_us: Option<(u64, u64)>,
     /// Playing pauses when it reaches this frame (see [`Command::PlayUntil`]).
     pub stop_at: Option<usize>,
+    /// While [`SkipIdle`] is on: how long playing goes on after a change, in milliseconds.
+    pub skip_idle_ms: Option<u64>,
+    /// Recorded time skipped over since the player started.
+    pub skipped_us: u64,
 }
 
 impl Default for PlayState {
@@ -135,12 +188,14 @@ impl Default for PlayState {
             range: None,
             range_us: None,
             stop_at: None,
+            skip_idle_ms: None,
+            skipped_us: 0,
         }
     }
 }
 
 /// A change to the playhead or the settings.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     Play,
     Pause,
@@ -162,6 +217,8 @@ pub enum Command {
     /// Play and pause on reaching this frame index. Clients see every frame on the way, unlike
     /// a seek. Any other move of the playhead, and pausing, cancels the stop.
     PlayUntil(usize),
+    /// Jump over stretches where nothing changes while playing, or play every frame with `None`.
+    SkipIdle(Option<SkipIdle>),
 }
 
 /// The playback clock of one recording. Dropping it stops the clock.
@@ -227,6 +284,10 @@ struct Clock {
     last_sent: Option<usize>,
     /// The next frame continues no earlier one: a client should get it primed.
     discontinuity: bool,
+    skip: Option<SkipIdle>,
+    /// Where playback last started, sought or jumped to: a quiet stretch counts from here or
+    /// from the last change, whichever is later.
+    quiet_from: usize,
 }
 
 impl Clock {
@@ -253,6 +314,8 @@ impl Clock {
             median_step,
             last_sent: None,
             discontinuity: true,
+            skip: None,
+            quiet_from: 0,
         }
     }
 
@@ -272,6 +335,35 @@ impl Clock {
 
     fn index_at(&self, t_us: u64) -> usize {
         self.frames.partition_point(|f| f.t_us <= t_us).saturating_sub(1)
+    }
+
+    /// The frame to play after the current one: the next, or with [`SkipIdle`] the frame before
+    /// the next change once the current stretch has been quiet for its `keep`. Never past
+    /// [`Self::end`] or a pending stop.
+    fn next_index(&self) -> usize {
+        let i = self.s.index;
+        let next = i + 1;
+        let Some(skip) = &self.skip else { return next };
+        let p = skip.changes.partition_point(|&c| c <= i);
+        let anchor = p
+            .checked_sub(1)
+            .map_or(self.quiet_from, |p| skip.changes[p].max(self.quiet_from))
+            .min(i);
+        let quiet = self.frames[i].t_us.saturating_sub(self.frames[anchor].t_us);
+        if quiet < skip.keep.as_micros() as u64 {
+            return next;
+        }
+        let mut target = match skip.changes.get(p) {
+            // Land on the frame before the change, so the change itself goes out as recorded,
+            // after its recorded gap.
+            Some(&change) => change - 1,
+            None => usize::MAX,
+        };
+        target = target.min(self.end());
+        if let Some(stop) = self.s.stop_at.filter(|&s| s > i) {
+            target = target.min(stop);
+        }
+        target.max(next)
     }
 
     /// The wait after sending frame `index` while playing.
@@ -365,6 +457,7 @@ impl Clock {
             .is_some_and(|prev| index == prev || index == prev + 1);
         self.discontinuity |= !continues;
         self.s.index = index;
+        self.quiet_from = index;
     }
 
     async fn run(mut self, mut commands: mpsc::UnboundedReceiver<Command>) {
@@ -382,7 +475,15 @@ impl Clock {
                 _ = sleep_until(deadline) => {
                     if self.s.playing && sent_current {
                         if self.s.index < self.end() {
-                            self.s.index += 1;
+                            let next = self.next_index();
+                            if next == self.s.index + 1 {
+                                self.s.index = next;
+                            } else {
+                                self.s.skipped_us += self.frames[next]
+                                    .t_us
+                                    .saturating_sub(self.frames[self.s.index + 1].t_us);
+                                self.jump_to(next);
+                            }
                             if self.s.stop_at == Some(self.s.index) {
                                 self.s.playing = false;
                                 self.s.stop_at = None;
@@ -417,6 +518,7 @@ impl Clock {
                             | Command::Timing(_)
                             | Command::HeaderMode(_)
                             | Command::Prime(_)
+                            | Command::SkipIdle(_)
                     ) {
                         self.s.stop_at = None;
                     }
@@ -427,6 +529,7 @@ impl Clock {
                                 self.s.stop_at = Some(index);
                                 if !self.s.playing {
                                     self.s.playing = true;
+                                    self.quiet_from = self.s.index;
                                     if sent_current {
                                         deadline = Instant::now() + self.interval(self.s.index);
                                     }
@@ -436,6 +539,7 @@ impl Clock {
                         Command::Play => {
                             if !self.s.playing {
                                 self.s.playing = true;
+                                self.quiet_from = self.s.index;
                                 if self.s.index >= self.end() && !self.s.looping {
                                     self.jump_to(self.start());
                                     sent_current = false;
@@ -477,6 +581,11 @@ impl Clock {
                             self.s.header_mode = mode;
                         }
                         Command::Prime(prime) => self.s.prime = prime,
+                        Command::SkipIdle(skip) => {
+                            self.s.skip_idle_ms = skip.as_ref().map(|s| s.keep.as_millis() as u64);
+                            self.skip = skip;
+                            self.quiet_from = self.s.index;
+                        }
                         Command::Range(range) => {
                             self.s.range = range.map(|(a, b)| {
                                 let (a, b) = (self.index_at(a.min(b)), self.index_at(a.max(b)));

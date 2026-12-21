@@ -25,7 +25,8 @@ mod server;
 pub use actions::{ActionMode, ActionStatus, GameView, MAX_HOLD, RATE_LIMIT};
 pub use faults::{parse_ms, Conditions, Fault};
 pub use player::{
-    Bus, Command, Emitted, HeaderMode, PlayState, Player, Timing, IDLE_INTERVAL, MAX_GAP,
+    Bus, Command, Emitted, HeaderMode, PlayState, Player, SkipIdle, Timing, IDLE_INTERVAL,
+    MAX_GAP,
 };
 pub use prime::Priming;
 pub use server::{ClientStats, ReplayServer, ServerError, ServerOptions, ServerStats, TriggerCall};

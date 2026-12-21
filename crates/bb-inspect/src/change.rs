@@ -58,6 +58,29 @@ pub fn find_change(
     }
 }
 
+/// Every frame whose readings (catalog and contract) differ from the frame before it, as
+/// [`find_change`] finds them, plus every frame that carries game events: the frames a replay
+/// that skips idle stretches must not skip. Ascending. Ids in `ignore` don't count.
+pub fn change_frames(frames: &[Frame], contracts: &ContractSources, ignore: &[String]) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut previous = None;
+    for i in 0..frames.len() {
+        let Some(frame) = contracts.frame(frames, i) else { continue };
+        let has_events = frame.events.as_ref().is_some_and(|e| !e.events.is_empty());
+        let now: Vec<(&'static str, String)> = all_readings(&frame)
+            .into_iter()
+            .filter(|r| !ignore.iter().any(|x| x == r.id))
+            .map(|r| (r.id, r.text))
+            .collect();
+        let changed = previous.as_ref().is_some_and(|p| *p != now);
+        if i > 0 && (changed || has_events) {
+            out.push(i);
+        }
+        previous = Some(now);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -130,5 +153,23 @@ mod tests {
         };
         assert!(!heart.is_empty());
         assert_eq!(find_change(&frames, &contracts, 2, true, &heart), Some(7));
+        assert_eq!(change_frames(&frames, &contracts, &heart), vec![2, 7]);
+    }
+
+    #[test]
+    fn change_frames_match_find_change_and_include_events() {
+        use sc_telemetry_proto::v1::{EventsFrame, GameEvent, TelemetryStreamResponse};
+        let mut frames = frames();
+        let contracts = ContractSources::build(&frames);
+        assert_eq!(change_frames(&frames, &contracts, &[]), vec![2, 4, 6, 7]);
+
+        // An event in frame 9 makes it a change, though no reading differs.
+        let mut f = TelemetryStreamResponse::decode(frames[9].bytes.as_ref()).unwrap();
+        f.events = Some(EventsFrame {
+            events: vec![GameEvent::default()],
+        });
+        frames[9] = Frame::new(frames[9].t_us, Bytes::from(f.encode_to_vec()));
+        let contracts = ContractSources::build(&frames);
+        assert_eq!(change_frames(&frames, &contracts, &[]), vec![2, 4, 6, 7, 9]);
     }
 }

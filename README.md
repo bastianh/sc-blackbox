@@ -69,6 +69,12 @@ the game's, and hands clients that join mid-recording the contract details they 
 the header changes; every other byte is as recorded. `--header original --no-prime` sends the
 recorded bytes unchanged; `--timing 50` sends a frame every 50 ms instead of as recorded.
 
+`--skip-idle` jumps over stretches where no reading changes: after each change it plays one
+more second (`--skip-idle 3` for three), then jumps to the frame before the next change, so the
+change itself arrives as recorded. Frames with events always play. Readings that change all the
+time can be left out with `--ignore heart_rate`. Skipped frames never go out; clients see a jump,
+as after a seek.
+
 `bb play` is also a fake game for testing a client's error handling. While it runs, type
 `help` for the faults it can inject: `disconnect`, `outage 5s`, `stall 2s`, `corrupt`,
 `regen <passphrase>`, `lockout`, `drop 10`, `jitter 40`, `nopass on`, `actions filtered`...

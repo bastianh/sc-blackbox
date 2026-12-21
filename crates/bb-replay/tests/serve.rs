@@ -3,7 +3,7 @@ use std::{sync::Arc, time::Duration};
 use bb_format::{wire, Frame};
 use bb_replay::{
     ActionMode, ActionStatus, Bus, Command, Conditions, Fault, HeaderMode, Player, ReplayServer,
-    ServerOptions, Timing,
+    ServerOptions, SkipIdle, Timing,
 };
 use bytes::Bytes;
 use prost::Message;
@@ -663,4 +663,80 @@ async fn play_until_sends_every_frame_and_pauses_there() {
     player.send(Command::PlayUntil(2));
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(!state.borrow().playing);
+}
+
+#[tokio::test]
+async fn skip_idle_jumps_to_the_frame_before_each_change() {
+    let bus = Bus::new();
+    let mut rx = bus.subscribe();
+    let frames = frames(40);
+    let player = Player::spawn(frames.clone(), bus);
+    let mut state = player.watch();
+
+    // Changes at 10 and 30; keep 200 ms, which is 4 frames at 50 ms.
+    let skip = SkipIdle {
+        changes: Arc::from(vec![10, 30]),
+        keep: Duration::from_millis(200),
+    };
+    assert_eq!(skip.skippable_us(&frames, 0, 39), 1_100_000);
+    player.send(Command::SkipIdle(Some(skip)));
+    player.send(Command::Speed(20.0));
+    player.send(Command::Play);
+    let mut seen = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while seen.last() != Some(&39) {
+            let e = rx.recv().await.unwrap();
+            if seen.last() != Some(&e.index) {
+                seen.push(e.index);
+            }
+        }
+    })
+    .await
+    .expect("playback reaches the end");
+    state.wait_for(|s| !s.playing).await.unwrap();
+    assert_eq!(
+        seen,
+        [0, 1, 2, 3, 4, 9, 10, 11, 12, 13, 14, 29, 30, 31, 32, 33, 34, 39],
+        "4 frames after each change, then the frame before the next"
+    );
+    let s = state.borrow().clone();
+    assert_eq!((s.skip_idle_ms, s.skipped_us), (Some(200), 1_100_000));
+
+    // Turned off, every frame plays again.
+    player.send(Command::SkipIdle(None));
+    player.send(Command::Seek(0));
+    state.wait_for(|s| s.index == 0 && s.skip_idle_ms.is_none()).await.unwrap();
+    player.send(Command::PlayUntil(12));
+    let mut seen = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while seen.last() != Some(&12) {
+            let e = rx.recv().await.unwrap();
+            if seen.last() != Some(&e.index) {
+                seen.push(e.index);
+            }
+        }
+    })
+    .await
+    .expect("playback reaches frame 12");
+    let from = seen.iter().position(|i| *i == 0).unwrap();
+    assert_eq!(seen[from..], (0..=12).collect::<Vec<_>>()[..]);
+}
+
+#[tokio::test]
+async fn skip_idle_stops_at_a_pending_stop() {
+    let bus = Bus::new();
+    let player = Player::spawn(frames(40), bus);
+    let mut state = player.watch();
+    player.send(Command::SkipIdle(Some(SkipIdle {
+        changes: Arc::from(vec![30]),
+        keep: Duration::from_millis(100),
+    })));
+    player.send(Command::Speed(20.0));
+    player.send(Command::PlayUntil(20));
+    state.wait_for(|s| s.playing).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), state.wait_for(|s| !s.playing))
+        .await
+        .expect("playing pauses")
+        .unwrap();
+    assert_eq!(state.borrow().index, 20, "the jump stops at the stop, not past it");
 }
