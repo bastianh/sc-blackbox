@@ -1,6 +1,6 @@
 <script lang="ts">
-  // The frame at the playhead: the catalog's readings and the raw JSON, with what changed since
-  // the previous frame marked.
+  // The frame at the playhead: the catalog's readings (plus the tracked contract) and the raw
+  // JSON, with what changed since the previous frame marked, and stepping from change to change.
   import type { FrameDetail, Reading } from "./api";
   import { formatTime } from "./format";
   import JsonNode from "./JsonNode.svelte";
@@ -9,15 +9,28 @@
     detail: FrameDetail | null;
     pinned: string[];
     onpin: (id: string) => void;
+    /// Readings that don't count as a change.
+    ignored: string[];
+    searching: boolean;
+    /// The frame "play to next change" stops at, while it plays.
+    stopAt: number | null;
+    onignored: (ids: string[]) => void;
+    onfind: (mode: "prev" | "next" | "play") => void;
   }
-  let { detail, pinned, onpin }: Props = $props();
+  let { detail, pinned, onpin, ignored, searching, stopAt, onignored, onfind }: Props = $props();
+
+  function toggleIgnore(id: string) {
+    onignored(ignored.includes(id) ? ignored.filter((i) => i !== id) : [...ignored, id]);
+  }
 
   let tab = $state<"catalog" | "json">("catalog");
   let changedOnly = $state(false);
 
   const previous = $derived(new Map((detail?.previous_readings ?? []).map((r) => [r.id, r.text])));
   const isChanged = (r: Reading) => detail?.index !== 0 && previous.get(r.id) !== r.text;
-  const rows = $derived((detail?.readings ?? []).filter((r) => !changedOnly || isChanged(r)));
+  const rows = $derived(
+    (detail?.readings ?? []).filter((r) => !changedOnly || (isChanged(r) && !ignored.includes(r.id))),
+  );
   const gameTime = $derived(
     detail && detail.game_time_unix_ms > 0 ? new Date(detail.game_time_unix_ms).toISOString().slice(11, 23) : "—",
   );
@@ -30,6 +43,23 @@
   </div>
   {#if tab === "catalog"}
     <label class="inline"><input type="checkbox" bind:checked={changedOnly} /> Changed only</label>
+  {/if}
+</div>
+<div class="find">
+  <button class="small" onclick={() => onfind("prev")} disabled={searching || !detail} title="Previous change (Shift+N)">◀ Change</button>
+  <button class="small" onclick={() => onfind("next")} disabled={searching || !detail} title="Next change (N)">Change ▶</button>
+  <button
+    class="small"
+    onclick={() => onfind("play")}
+    disabled={searching || !detail}
+    title="Play at the set speed, so clients see every frame, and pause at the next change"
+  >
+    Play to next change
+  </button>
+  {#if stopAt !== null}<span class="muted">stops at frame {stopAt + 1}</span>{/if}
+  {#if ignored.length}
+    <span class="muted" title={ignored.join(", ")}>{ignored.length} ignored</span>
+    <button class="link small" onclick={() => onignored([])}>Count all</button>
   {/if}
 </div>
 
@@ -47,9 +77,18 @@
     <table>
       <tbody>
         {#each rows as r (r.id)}
-          <tr class={{ changed: isChanged(r) }}>
+          <tr class={{ changed: isChanged(r) && !ignored.includes(r.id), ignored: ignored.includes(r.id) }}>
             <td class="label" title={r.id}>{r.long_label ?? r.label}</td>
             <td class="text">{r.text}</td>
+            <td class="pin">
+              <button
+                class="small"
+                onclick={() => toggleIgnore(r.id)}
+                title={ignored.includes(r.id) ? "Count changes of this field again" : "Don't stop at changes of this field"}
+              >
+                {ignored.includes(r.id) ? "Count" : "Ignore"}
+              </button>
+            </td>
             <td class="pin">
               {#if r.number !== null}
                 <button
@@ -98,6 +137,16 @@
   .tabs button.active {
     background: #1f4f7a;
     border-color: #2f6ea3;
+  }
+  .find {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    margin-bottom: 8px;
+  }
+  tr.ignored td {
+    opacity: 0.5;
   }
   .facts {
     display: flex;

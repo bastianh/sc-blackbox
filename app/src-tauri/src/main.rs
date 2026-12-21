@@ -1,12 +1,13 @@
 // No console window in release builds on Windows.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod hotkeys;
 mod passphrase;
 
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc, time::Duration};
 
 use bb_format::{bookmarks, Bookmark, Frame, Meta, Recording, Writer};
-use bb_inspect::{Overview, Reading, Series};
+use bb_inspect::{ContractSources, Overview, Reading, Series};
 use bb_record::{RecordOptions, Recorder};
 use bb_replay::{
     ActionMode, Bus, Command, Conditions, Fault, HeaderMode, PlayState, Player, ReplayServer,
@@ -18,6 +19,7 @@ use sc_telemetry_client::Passphrase;
 use sc_telemetry_proto::v1::ListTriggerableActionsResponse;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
+#[cfg(not(windows))]
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use tokio::sync::Mutex;
 
@@ -32,12 +34,17 @@ struct AppState {
     recorder: Mutex<Option<ActiveRecording>>,
     /// Where the save-replay hotkey puts files; `None` for the default.
     replay_dir: Mutex<Option<PathBuf>>,
+    /// Polls the hotkeys; replaced when they change.
+    #[cfg(windows)]
+    hotkeys: std::sync::Mutex<Option<hotkeys::Poller>>,
 }
 
 struct Loaded {
     path: PathBuf,
     player: Player,
     frames: Arc<Vec<Frame>>,
+    /// Where each frame's contract details come from.
+    contracts: Arc<ContractSources>,
     actions: ListTriggerableActionsResponse,
 }
 
@@ -61,6 +68,16 @@ async fn loaded_frames(state: &AppState) -> CmdResult<Arc<Vec<Frame>>> {
         .await
         .as_ref()
         .map(|l| Arc::clone(&l.frames))
+        .ok_or_else(|| "Open a recording first.".to_owned())
+}
+
+async fn loaded_contracts(state: &AppState) -> CmdResult<(Arc<Vec<Frame>>, Arc<ContractSources>)> {
+    state
+        .loaded
+        .lock()
+        .await
+        .as_ref()
+        .map(|l| (Arc::clone(&l.frames), Arc::clone(&l.contracts)))
         .ok_or_else(|| "Open a recording first.".to_owned())
 }
 
@@ -96,12 +113,13 @@ struct RecordingInfo {
 #[tauri::command]
 async fn open_recording(state: State<'_, AppState>, path: String) -> CmdResult<RecordingInfo> {
     let file = PathBuf::from(&path);
-    let (rec, overview) = {
+    let (rec, overview, contracts) = {
         let file = file.clone();
         blocking(move || {
             let rec = Recording::open(file)?;
             let overview = Overview::build(&rec.frames);
-            Ok::<_, bb_format::FormatError>((rec, overview))
+            let contracts = ContractSources::build(&rec.frames);
+            Ok::<_, bb_format::FormatError>((rec, overview, contracts))
         })
         .await?
         .map_err(|e| format!("Couldn't open {path}: {e}"))?
@@ -142,6 +160,7 @@ async fn open_recording(state: State<'_, AppState>, path: String) -> CmdResult<R
         path: file,
         player,
         frames,
+        contracts: Arc::new(contracts),
         actions,
     });
     Ok(info)
@@ -172,7 +191,7 @@ struct FrameDetail {
 
 #[tauri::command]
 async fn frame_detail(state: State<'_, AppState>, index: usize) -> CmdResult<FrameDetail> {
-    let frames = loaded_frames(&state).await?;
+    let (frames, contracts) = loaded_contracts(&state).await?;
     blocking(move || {
         let frame = frames.get(index).ok_or("No such frame.")?;
         let (json, error) = match bb_inspect::frame_json(&frame.bytes) {
@@ -181,13 +200,15 @@ async fn frame_detail(state: State<'_, AppState>, index: usize) -> CmdResult<Fra
         };
         let previous_frame = index.checked_sub(1).and_then(|i| frames.get(i));
         let previous = previous_frame.and_then(|f| bb_inspect::frame_json(&f.bytes).ok());
-        let readings_of = |f: &Frame| {
-            bb_inspect::decode(&f.bytes)
-                .map(|m| bb_inspect::readings(&m))
+        // Catalog and contract readings, with the contract details the frame left out.
+        let readings_of = |i: usize| {
+            contracts
+                .frame(&frames, i)
+                .map(|m| bb_inspect::all_readings(&m))
                 .unwrap_or_default()
         };
-        let readings = readings_of(frame);
-        let previous_readings = previous_frame.map(readings_of).unwrap_or_default();
+        let readings = readings_of(index);
+        let previous_readings = index.checked_sub(1).map(readings_of).unwrap_or_default();
         Ok(FrameDetail {
             index,
             t_us: frame.t_us,
@@ -202,6 +223,18 @@ async fn frame_detail(state: State<'_, AppState>, index: usize) -> CmdResult<Fra
         })
     })
     .await?
+}
+
+/// The next frame after `from` (or the last before it) where a reading changes, ignoring `ignore`.
+#[tauri::command]
+async fn find_change(
+    state: State<'_, AppState>,
+    from: usize,
+    forward: bool,
+    ignore: Vec<String>,
+) -> CmdResult<Option<usize>> {
+    let (frames, contracts) = loaded_contracts(&state).await?;
+    blocking(move || bb_inspect::find_change(&frames, &contracts, from, forward, &ignore)).await
 }
 
 #[tauri::command]
@@ -224,6 +257,7 @@ enum Transport {
     HeaderMode(HeaderMode),
     Prime(bool),
     Range(Option<(u64, u64)>),
+    PlayUntil(usize),
 }
 
 #[tauri::command]
@@ -242,6 +276,7 @@ async fn transport(state: State<'_, AppState>, command: Transport) -> CmdResult<
         Transport::HeaderMode(m) => Command::HeaderMode(m),
         Transport::Prime(p) => Command::Prime(p),
         Transport::Range(r) => Command::Range(r),
+        Transport::PlayUntil(i) => Command::PlayUntil(i),
     });
     Ok(())
 }
@@ -668,8 +703,8 @@ async fn run_hotkey(app: AppHandle, action: HotkeyAction) {
     let _ = app.emit("hotkey", event);
 }
 
-/// Registers the global hotkeys (empty ones are left out) and the folder for saved replays.
-/// Returns the problems, such as a hotkey another program holds.
+/// Sets the global hotkeys (empty ones are left out) and the folder for saved replays.
+/// Returns the problems, such as a hotkey that doesn't parse.
 #[tauri::command]
 async fn hotkeys_set(
     app: AppHandle,
@@ -681,9 +716,8 @@ async fn hotkeys_set(
         .map(|d| d.trim().to_owned())
         .filter(|d| !d.is_empty())
         .map(PathBuf::from);
-    let shortcuts = app.global_shortcut();
-    shortcuts.unregister_all().map_err(|e| e.to_string())?;
     let mut problems = Vec::new();
+    let mut bindings = Vec::new();
     for (keys, action, what) in [
         (&hotkeys.mark, HotkeyAction::Mark, "Bookmark"),
         (&hotkeys.range, HotkeyAction::Range, "Range"),
@@ -693,16 +727,59 @@ async fn hotkeys_set(
         if keys.is_empty() {
             continue;
         }
-        let registered = shortcuts.on_shortcut(keys, move |app, _shortcut, event| {
+        match hotkeys::parse(keys) {
+            Ok(combo) if bindings.iter().any(|(c, _, _)| *c == combo) => {
+                problems.push(format!("{what} hotkey {keys:?} is already used for another action."))
+            }
+            Ok(combo) => bindings.push((combo, action, keys.to_owned())),
+            Err(e) => problems.push(format!("{what} hotkey: {e}")),
+        }
+    }
+    install_hotkeys(&app, &state, bindings, &mut problems)?;
+    Ok(problems)
+}
+
+#[cfg(windows)]
+fn install_hotkeys(
+    app: &AppHandle,
+    state: &AppState,
+    bindings: Vec<(hotkeys::Combo, HotkeyAction, String)>,
+    _problems: &mut Vec<String>,
+) -> CmdResult<()> {
+    let mut poller = state.hotkeys.lock().map_err(|e| e.to_string())?;
+    // Stop the old thread before the new one starts, so a held key doesn't fire twice.
+    *poller = None;
+    if bindings.is_empty() {
+        return Ok(());
+    }
+    let app = app.clone();
+    let bindings = bindings.into_iter().map(|(c, a, _)| (c, a)).collect();
+    *poller = Some(hotkeys::Poller::start(bindings, move |action| {
+        tauri::async_runtime::spawn(run_hotkey(app.clone(), action));
+    }));
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn install_hotkeys(
+    app: &AppHandle,
+    _state: &AppState,
+    bindings: Vec<(hotkeys::Combo, HotkeyAction, String)>,
+    problems: &mut Vec<String>,
+) -> CmdResult<()> {
+    let shortcuts = app.global_shortcut();
+    shortcuts.unregister_all().map_err(|e| e.to_string())?;
+    for (_, action, keys) in bindings {
+        let registered = shortcuts.on_shortcut(keys.as_str(), move |app, _shortcut, event| {
             if event.state == ShortcutState::Pressed {
                 tauri::async_runtime::spawn(run_hotkey(app.clone(), action));
             }
         });
         if let Err(e) = registered {
-            problems.push(format!("{what} hotkey {keys:?}: {e}"));
+            problems.push(format!("Hotkey {keys:?}: {e}"));
         }
     }
-    Ok(problems)
+    Ok(())
 }
 
 fn format_us(us: u64) -> String {
@@ -773,20 +850,24 @@ async fn status(state: State<'_, AppState>) -> CmdResult<Status> {
 }
 
 fn main() {
-    tauri::Builder::default()
-        .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+    let builder = tauri::Builder::default().plugin(tauri_plugin_dialog::init());
+    #[cfg(not(windows))]
+    let builder = builder.plugin(tauri_plugin_global_shortcut::Builder::new().build());
+    builder
         .manage(AppState {
             bus: Bus::new(),
             loaded: Mutex::new(None),
             server: Mutex::new(None),
             recorder: Mutex::new(None),
             replay_dir: Mutex::new(None),
+            #[cfg(windows)]
+            hotkeys: std::sync::Mutex::new(None),
         })
         .invoke_handler(tauri::generate_handler![
             open_recording,
             startup_file,
             frame_detail,
+            find_change,
             series,
             transport,
             bookmark_add,

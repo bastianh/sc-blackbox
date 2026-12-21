@@ -103,6 +103,7 @@ save). While it runs, type `mark [label]`, `range [label]` (again to end it), or
 `save [file]`. Saved replays go to `--replay-dir` as `replay-<UTC time>.bbrec`.
 
 Other commands: `bb info [--frames]`, `bb frame x.bbrec 100 [--catalog | --overview]`,
+`bb frame x.bbrec --changes [--ignore heart_rate]` (every frame where a reading or the mission changes),
 `bb import <capture.pb> -o x.bbrec`, `bb export x.bbrec -o capture.pb`.
 
 The SDK's `.proto` files are read at build time from `../starcitizen-sdk`; set
@@ -121,7 +122,9 @@ npx tauri dev
 
 Global hotkeys (configurable under **Hotkeys** in the record card) work while the game has
 focus: Ctrl+Alt+B bookmarks, Ctrl+Alt+R starts and ends a range, Ctrl+Alt+S saves the instant
-replay. In a recording: `B` bookmarks the playhead, `I` and `O` select, `Esc` clears.
+replay. On Windows the app polls the keys, because the game blocks registered hotkeys; the keys
+also reach the game. In a recording: `B` bookmarks the playhead, `I` and `O` select, `Esc`
+clears, `N` / `Shift+N` jump to the next / previous change in the inspector.
 
 ## Tests
 

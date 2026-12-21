@@ -6,7 +6,12 @@
 //! - [`Overview::build`] summarises a recording for a timeline: which parts of the frame are
 //!   present when, state spans, events, and the numeric fields that have data.
 //! - [`series`] gives the values of chosen catalog fields over time, for charts.
+//! - [`ContractSources`] and [`all_readings`] add the tracked contract (mission), which the
+//!   catalog doesn't cover, with the details the game sends only once per revision kept.
+//! - [`find_change`] finds the next frame where the readings change.
 
+mod change;
+mod contract;
 mod overview;
 
 use std::sync::LazyLock;
@@ -17,6 +22,8 @@ use sc_field_catalog::{FieldDef, Kind, Surface, Value, FIELDS};
 use sc_telemetry_proto::v1::TelemetryStreamResponse;
 use serde::Serialize;
 
+pub use change::find_change;
+pub use contract::{all_readings, contract_readings, ContractSources};
 pub use overview::{series, EventMark, FieldInfo, Lane, Overview, Series, Span};
 
 static POOL: LazyLock<DescriptorPool> = LazyLock::new(|| {

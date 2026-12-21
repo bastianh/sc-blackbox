@@ -112,6 +112,8 @@ pub struct PlayState {
     pub range: Option<(usize, usize)>,
     /// The receive times of the range's first and last frames.
     pub range_us: Option<(u64, u64)>,
+    /// Playing pauses when it reaches this frame (see [`Command::PlayUntil`]).
+    pub stop_at: Option<usize>,
 }
 
 impl Default for PlayState {
@@ -132,6 +134,7 @@ impl Default for PlayState {
             sent_sequence: 0,
             range: None,
             range_us: None,
+            stop_at: None,
         }
     }
 }
@@ -156,6 +159,9 @@ pub enum Command {
     /// Play only the frames received from the first to the second time (in either order), or
     /// the whole recording with `None`. Moves the playhead to the range's start if it is outside.
     Range(Option<(u64, u64)>),
+    /// Play and pause on reaching this frame index. Clients see every frame on the way, unlike
+    /// a seek. Any other move of the playhead, and pausing, cancels the stop.
+    PlayUntil(usize),
 }
 
 /// The playback clock of one recording. Dropping it stops the clock.
@@ -377,6 +383,10 @@ impl Clock {
                     if self.s.playing && sent_current {
                         if self.s.index < self.end() {
                             self.s.index += 1;
+                            if self.s.stop_at == Some(self.s.index) {
+                                self.s.playing = false;
+                                self.s.stop_at = None;
+                            }
                         } else if self.s.looping {
                             self.jump_to(self.start());
                         } else {
@@ -400,7 +410,29 @@ impl Clock {
                 }
                 command = commands.recv() => {
                     let Some(command) = command else { return };
+                    if !matches!(
+                        command,
+                        Command::Speed(_)
+                            | Command::Loop(_)
+                            | Command::Timing(_)
+                            | Command::HeaderMode(_)
+                            | Command::Prime(_)
+                    ) {
+                        self.s.stop_at = None;
+                    }
                     match command {
+                        Command::PlayUntil(index) => {
+                            let index = index.min(self.last());
+                            if index > self.s.index {
+                                self.s.stop_at = Some(index);
+                                if !self.s.playing {
+                                    self.s.playing = true;
+                                    if sent_current {
+                                        deadline = Instant::now() + self.interval(self.s.index);
+                                    }
+                                }
+                            }
+                        }
                         Command::Play => {
                             if !self.s.playing {
                                 self.s.playing = true;

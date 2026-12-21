@@ -126,6 +126,7 @@ export interface PlayState {
   sent_sequence: number;
   range: [number, number] | null;
   range_us: [number, number] | null;
+  stop_at: number | null;
 }
 
 export type ActionStatus =
@@ -248,7 +249,8 @@ export type Transport =
   | { kind: "timing"; value: Timing }
   | { kind: "headerMode"; value: HeaderMode }
   | { kind: "prime"; value: boolean }
-  | { kind: "range"; value: [number, number] | null };
+  | { kind: "range"; value: [number, number] | null }
+  | { kind: "playUntil"; value: number };
 
 export const api = {
   openRecording: (path: string) => invoke<RecordingInfo>("open_recording", { path }),
@@ -256,6 +258,8 @@ export const api = {
   frameDetail: (index: number) => invoke<FrameDetail>("frame_detail", { index }),
   series: (ids: string[], maxPoints: number) => invoke<Series>("series", { ids, maxPoints }),
   transport: (command: Transport) => invoke<void>("transport", { command }),
+  findChange: (from: number, forward: boolean, ignore: string[]) =>
+    invoke<number | null>("find_change", { from, forward, ignore }),
   bookmarkAdd: (bookmark: Bookmark) => invoke<Bookmark[]>("bookmark_add", { bookmark }),
   bookmarkUpdate: (bookmark: Bookmark) => invoke<Bookmark[]>("bookmark_update", { bookmark }),
   bookmarkDelete: (id: number) => invoke<Bookmark[]>("bookmark_delete", { id }),

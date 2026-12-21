@@ -629,3 +629,38 @@ async fn a_range_limits_playback_and_loops_inside_it() {
     player.send(Command::Range(None));
     state.wait_for(|s| s.range.is_none()).await.unwrap();
 }
+
+#[tokio::test]
+async fn play_until_sends_every_frame_and_pauses_there() {
+    let bus = Bus::new();
+    let mut rx = bus.subscribe();
+    let player = Player::spawn(frames(20), bus);
+    let mut state = player.watch();
+
+    player.send(Command::Speed(20.0));
+    player.send(Command::Seek(3));
+    state.wait_for(|s| s.index == 3).await.unwrap();
+    player.send(Command::PlayUntil(9));
+    state.wait_for(|s| s.playing).await.unwrap();
+    let mut seen = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while seen.last() != Some(&9) {
+            let e = rx.recv().await.unwrap();
+            if seen.last() != Some(&e.index) {
+                seen.push(e.index);
+            }
+        }
+    })
+    .await
+    .expect("playback reaches frame 9");
+    state.wait_for(|s| !s.playing).await.unwrap();
+    let s = state.borrow().clone();
+    assert_eq!((s.index, s.stop_at), (9, None));
+    let from = seen.iter().position(|i| *i == 3).expect("frame 3 went out");
+    assert_eq!(seen[from..], [3, 4, 5, 6, 7, 8, 9], "no frame skipped");
+
+    // A stop behind the playhead does nothing.
+    player.send(Command::PlayUntil(2));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!state.borrow().playing);
+}

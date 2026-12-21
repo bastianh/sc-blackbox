@@ -139,9 +139,13 @@ WAL mode and one transaction per chunk, so a crash loses at most the last second
 - [x] Point and range bookmarks with label, note and color, stored in the `.bbrec`. App: a
   Bookmarks lane on the timeline, a list to edit, delete, go to or loop a range, `B` to bookmark
   the playhead, `I`/`O` to select, "Add selection", "Loop selection". CLI: `bb bookmarks`.
-- [x] Global hotkeys while the game has focus (`tauri-plugin-global-shortcut`, default
-  Ctrl+Alt+B bookmark, Ctrl+Alt+R start/end range, Ctrl+Alt+S save instant replay; configurable).
-  `bb record` takes `mark`, `range` and `save` on stdin instead.
+- [x] Global hotkeys while the game has focus (default Ctrl+Alt+B bookmark, Ctrl+Alt+R
+  start/end range, Ctrl+Alt+S save instant replay; configurable). `RegisterHotKey` (what
+  `tauri-plugin-global-shortcut` uses) doesn't fire while Star Citizen has focus, most likely
+  because the game reads the keyboard through Raw Input with `RIDEV_NOHOTKEYS`; the game isn't
+  elevated. On Windows a thread now polls `GetAsyncKeyState` every 10 ms instead, as OBS does;
+  the keys also reach the game. Other systems keep the plugin. `bb record` takes `mark`,
+  `range` and `save` on stdin instead.
 - [x] Rule engine (`bb-rules`, TOML, see `crates/bb-rules/rules.example.toml`): game events,
   stream markers, field equals/above/below with hysteresis, `changes` (label `{value}`),
   sub-frame `present`, `all`/`any`/`not`, on catalog ids or proto paths. Point rules fire on the
@@ -155,8 +159,16 @@ WAL mode and one transaction per chunk, so a crash loses at most the last second
   start at 0, carry `instant_replay`/`offset_us` meta and the bookmarks inside the window, and
   their first frame is primed with the contract details that scrolled out of the window.
 - [ ] Rules over field catalog values that need several frames (rates, "dropped by 20 within 2 s").
-- [ ] Try the hotkeys in the real game (exclusive full screen may swallow them; borderless works
-  for most games).
+- [ ] Try the polling hotkeys in the real game, borderless and exclusive full screen.
+- [x] Mission readings: the catalog doesn't cover `tracked_contract`, so the inspector (and
+  `bb frame --catalog`) adds contract title, giver, objective, objectives done, time limit and
+  id, with the details the game sends once per revision kept for the frames after.
+- [x] Change stepping: next/previous frame where a reading (catalog or contract) changes, with
+  fields to ignore (`N` / `Shift+N`), and "Play to next change", which plays at the set speed so
+  clients see every frame and pauses there (`Command::PlayUntil`). `bb frame x.bbrec --changes
+  [--ignore heart_rate]` lists every change.
+- [ ] Rules over contract details (`equals`/`present` see them only in the frame that carries
+  them; `changes` already works).
 
 ### M4 editing
 - Non-destructive clip lists over immutable source recordings.

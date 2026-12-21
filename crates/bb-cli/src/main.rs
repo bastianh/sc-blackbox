@@ -163,14 +163,20 @@ enum Cmd {
     Frame {
         file: PathBuf,
         /// Frame index, from 0. Negative counts from the end.
-        #[arg(allow_hyphen_values = true, default_value_t = 0)]
+        #[arg(allow_negative_numbers = true, default_value_t = 0)]
         index: i64,
-        /// Print the catalog readings instead of the JSON.
+        /// Print the catalog readings, and the tracked contract, instead of the JSON.
         #[arg(long)]
         catalog: bool,
         /// Print the timeline overview of the whole recording instead.
         #[arg(long, conflicts_with = "catalog")]
         overview: bool,
+        /// List every frame from `index` on where a reading changes, and what changed.
+        #[arg(long, conflicts_with_all = ["catalog", "overview"])]
+        changes: bool,
+        /// With --changes: reading ids that don't count, comma-separated (e.g. heart_rate).
+        #[arg(long, value_delimiter = ',', requires = "changes")]
+        ignore: Vec<String>,
     },
     /// Convert an SDK capture file (.pb) into a recording.
     Import {
@@ -357,7 +363,15 @@ async fn main() -> Result<()> {
             index,
             catalog,
             overview,
-        } => cmd_frame(&file, index, catalog, overview),
+            changes,
+            ignore,
+        } => {
+            if changes {
+                cmd_changes(&file, index, &ignore)
+            } else {
+                cmd_frame(&file, index, catalog, overview)
+            }
+        }
         Cmd::Info { file, frames } => {
             cmd_info(&file)?;
             if frames {
@@ -840,14 +854,57 @@ fn cmd_frame(file: &Path, index: i64, catalog: bool, overview: bool) -> Result<(
         .and_then(|i| rec.frames.get(i))
         .with_context(|| format!("the recording has frames 0 to {}", len - 1))?;
     if catalog {
-        let msg = bb_inspect::decode(&frame.bytes).context("the frame doesn't decode")?;
-        for r in bb_inspect::readings(&msg) {
+        let contracts = bb_inspect::ContractSources::build(&rec.frames);
+        let msg = contracts
+            .frame(&rec.frames, i as usize)
+            .context("the frame doesn't decode")?;
+        for r in bb_inspect::all_readings(&msg) {
             println!("{:<24} {:<10} {}", r.id, r.label, r.text);
         }
     } else {
         let json = bb_inspect::frame_json(&frame.bytes).map_err(anyhow::Error::msg)?;
         println!("{}", serde_json::to_string_pretty(&json)?);
     }
+    Ok(())
+}
+
+fn cmd_changes(file: &Path, from: i64, ignore: &[String]) -> Result<()> {
+    let rec = Recording::open(file)?;
+    let frames = &rec.frames;
+    anyhow::ensure!(!frames.is_empty(), "the recording holds no frames");
+    let contracts = bb_inspect::ContractSources::build(frames);
+    let texts = |i: usize| -> Vec<(&'static str, String)> {
+        contracts
+            .frame(frames, i)
+            .map(|f| bb_inspect::all_readings(&f))
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|r| !ignore.iter().any(|x| x == r.id))
+            .map(|r| (r.id, r.text))
+            .collect()
+    };
+    let mut at = usize::try_from(from.max(0)).unwrap_or(0).min(frames.len() - 1);
+    let mut count = 0;
+    while let Some(i) = bb_inspect::find_change(frames, &contracts, at, true, ignore) {
+        let (before, after) = (texts(i - 1), texts(i));
+        let mut what = Vec::new();
+        for (id, text) in &after {
+            match before.iter().find(|(b, _)| b == id) {
+                Some((_, old)) if old != text => what.push(format!("{id}: {old} -> {text}")),
+                None => what.push(format!("{id}: + {text}")),
+                _ => {}
+            }
+        }
+        for (id, old) in &before {
+            if !after.iter().any(|(a, _)| a == id) {
+                what.push(format!("{id}: - {old}"));
+            }
+        }
+        println!("{:>7}  {}  {}", i, format_us(frames[i].t_us), what.join("; "));
+        count += 1;
+        at = i;
+    }
+    eprintln!("{count} change(s).");
     Ok(())
 }
 

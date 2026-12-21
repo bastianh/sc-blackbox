@@ -68,6 +68,9 @@
   let pinned = $state<string[]>(JSON.parse(localStorage.getItem(PINNED_KEY) ?? "null") ?? []);
   let series = $state<Series | null>(null);
   let detail = $state<FrameDetail | null>(null);
+  /// Readings that "next change" doesn't count, such as values that change in every frame.
+  let ignored = $state<string[]>(stored("bb.ignored", []));
+  let searching = $state(false);
 
   const player = $derived(status.player);
   const recorder = $derived(status.recorder);
@@ -243,6 +246,28 @@
     }
   }
 
+  function setIgnored(list: string[]) {
+    ignored = list;
+    localStorage.setItem("bb.ignored", JSON.stringify(list));
+  }
+
+  /// Jumps to the next or previous change, or plays up to the next one.
+  async function findChange(mode: "prev" | "next" | "play") {
+    if (!player || searching) return;
+    searching = true;
+    notice = null;
+    const index = await run(() => api.findChange(player!.index, mode !== "prev", ignored));
+    searching = false;
+    if (index === undefined) return;
+    if (index === null) {
+      notice = mode === "prev" ? "No earlier change." : "No change after this frame.";
+    } else if (mode === "play") {
+      transport({ kind: "playUntil", value: index });
+    } else {
+      transport({ kind: "seek", value: index });
+    }
+  }
+
   async function liveMark() {
     const b = await run(() => api.recordMark(liveLabel));
     if (b) notice = `Bookmark "${b.label}" at ${formatTime(b.t_start_us)}.`;
@@ -342,6 +367,8 @@
       transport({ kind: "seek", value: 0 });
     } else if (e.key === "End") {
       transport({ kind: "seek", value: player.frame_count - 1 });
+    } else if (e.key === "n" || e.key === "N") {
+      findChange(e.shiftKey ? "prev" : "next");
     } else if (e.key === "b" || e.key === "B") {
       bookmarksPanel?.addPoint();
     } else if (e.key === "i" || e.key === "I") {
@@ -470,7 +497,7 @@
         </div>
         <div class="row">
           <button onclick={applyHotkeys}>Apply</button>
-          <span class="muted">Such as Ctrl+Alt+B or Shift+F9. Leave a field empty to turn it off.</span>
+          <span class="muted">Such as Ctrl+Alt+B, Shift+F9 or Ctrl+Numpad5. Leave a field empty to turn it off. The keys also reach the game, so pick ones it doesn't use.</span>
         </div>
         {#each hotkeyProblems as p}<p class="warn">{p}</p>{/each}
       </details>
@@ -695,7 +722,16 @@
       </section>
 
       <section class="card">
-        <Inspector {detail} {pinned} onpin={pin} />
+        <Inspector
+          {detail}
+          {pinned}
+          onpin={pin}
+          {ignored}
+          {searching}
+          stopAt={player?.stop_at ?? null}
+          onignored={setIgnored}
+          onfind={findChange}
+        />
       </section>
     </div>
   {/if}

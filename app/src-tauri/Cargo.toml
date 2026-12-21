@@ -22,7 +22,13 @@ serde.workspace = true
 serde_json.workspace = true
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
-tauri-plugin-global-shortcut = "2"
 keyring = "4"
 tokio.workspace = true
 tokio-util.workspace = true
+
+# Windows polls the hotkey keys (see src/hotkeys.rs); other systems register them.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_UI_Input_KeyboardAndMouse"] }
+
+[target.'cfg(not(windows))'.dependencies]
+tauri-plugin-global-shortcut = "2"
