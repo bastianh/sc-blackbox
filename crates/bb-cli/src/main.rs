@@ -59,8 +59,8 @@ enum Cmd {
         /// Address to listen on. The default stands in for the game.
         #[arg(long, default_value = "127.0.0.1:2942")]
         addr: String,
-        /// Passphrase that clients must send.
-        #[arg(long, default_value = "test", conflicts_with = "any_passphrase")]
+        /// Passphrase that clients must send. `BB_PLAY_PASSPHRASE` keeps it off the command line.
+        #[arg(long, env = "BB_PLAY_PASSPHRASE", hide_env_values = true, default_value = "test", conflicts_with = "any_passphrase")]
         passphrase: String,
         /// Accept every call, with or without a passphrase.
         #[arg(long)]
@@ -392,22 +392,23 @@ async fn cmd_play(
         "Serving {} on {} ({}). Type `help` for faults to inject; Ctrl+C stops.",
         file.display(),
         server.addr(),
+        // Never print the passphrase: it may be the player's real one.
         match &passphrase {
-            Some(p) => format!("passphrase \"{p}\""),
-            None => "any passphrase".into(),
+            Some(_) => "passphrase required",
+            None => "any passphrase",
         }
     );
     if options.start == Start::OnFirstClient {
         eprintln!("Waiting for a client to connect.");
     }
 
-    // Commands typed on stdin. A closed stdin (as in CI) just stops this.
+    // Commands typed on stdin. A closed stdin (as in CI) just stops this. A plain thread, not
+    // Tokio's stdin: the runtime waits for its blocking read at shutdown, so Ctrl+C would hang.
     let (lines_tx, mut lines) = tokio::sync::mpsc::channel::<String>(16);
-    tokio::spawn(async move {
-        use tokio::io::AsyncBufReadExt;
-        let mut stdin = tokio::io::BufReader::new(tokio::io::stdin()).lines();
-        while let Ok(Some(line)) = stdin.next_line().await {
-            if lines_tx.send(line).await.is_err() {
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lines() {
+            let Ok(line) = line else { break };
+            if lines_tx.blocking_send(line).is_err() {
                 break;
             }
         }
