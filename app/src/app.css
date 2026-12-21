@@ -253,7 +253,8 @@ button.link {
   background: var(--danger);
 }
 
-.marker-sequence_gap,
+.marker-stall,
+.marker-sequence_reset,
 .marker-undecodable {
   background: var(--warn);
 }

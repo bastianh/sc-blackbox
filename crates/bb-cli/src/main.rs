@@ -1,5 +1,7 @@
 //! `bb`: record, replay, inspect and convert telemetry recordings without the app.
 
+mod stats;
+
 use std::{
     path::{Path, PathBuf},
     sync::Arc,
@@ -70,7 +72,12 @@ enum Cmd {
         paused: bool,
     },
     /// Show what a recording holds.
-    Info { file: PathBuf },
+    Info {
+        file: PathBuf,
+        /// Also decode every frame: timing, sequence steps, sub-frame presence, events.
+        #[arg(long)]
+        frames: bool,
+    },
     /// Convert an SDK capture file (.pb) into a recording.
     Import {
         input: PathBuf,
@@ -116,7 +123,13 @@ async fn main() -> Result<()> {
             let passphrase = (!any_passphrase).then_some(passphrase);
             cmd_play(&file, addr, passphrase, speed, looping, paused).await
         }
-        Cmd::Info { file } => cmd_info(&file),
+        Cmd::Info { file, frames } => {
+            cmd_info(&file)?;
+            if frames {
+                stats::print(&Recording::open(&file)?);
+            }
+            Ok(())
+        }
         Cmd::Import {
             input,
             output,
@@ -179,9 +192,9 @@ async fn cmd_record(
             _ = tick.tick() => {
                 let s = stats_rx.borrow_and_update().clone();
                 eprintln!(
-                    "{:>8}  {:?}  frames {}  seq {}  gaps {}  disconnects {}{}",
+                    "{:>8}  {:?}  frames {}  seq {}  stalls {}  resets {}  disconnects {}{}",
                     format_us(s.elapsed_us), s.state, s.frames, s.last_sequence,
-                    s.sequence_gaps, s.disconnects,
+                    s.stalls, s.sequence_resets, s.disconnects,
                     s.last_error.as_deref().map(|e| format!("  ({e})")).unwrap_or_default(),
                 );
                 if matches!(s.state, LinkState::Stopped | LinkState::Unauthenticated) {

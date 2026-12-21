@@ -173,7 +173,8 @@
         <span>{recorder.frames} frames</span>
         <span>{formatBytes(recorder.bytes)}</span>
         <span>seq {recorder.last_sequence}</span>
-        {#if recorder.sequence_gaps}<span class="warn">{recorder.sequence_gaps} gaps</span>{/if}
+        {#if recorder.stalls}<span class="warn">{recorder.stalls} stalls</span>{/if}
+        {#if recorder.sequence_resets}<span class="warn">{recorder.sequence_resets} sequence resets</span>{/if}
         {#if recorder.disconnects}<span class="warn">{recorder.disconnects} disconnects</span>{/if}
       {/if}
     </div>

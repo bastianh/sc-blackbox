@@ -63,6 +63,54 @@ async fn records_every_frame_of_the_mock_stream() {
 }
 
 #[tokio::test]
+async fn game_like_sequence_steps_are_normal_and_only_a_reset_is_marked() {
+    // The game's sequence counts its own frames: steps of about 4 at 75 FPS.
+    let mut sequences: Vec<u64> = (1..=20).map(|i| 1000 + i * 4).collect();
+    sequences.extend((1..=5).map(|i| i * 4)); // the game restarted its counter
+    let frames = sequences.iter().map(|&sequence| TelemetryStreamResponse {
+        header: Some(sc_telemetry_proto::v1::FrameHeader {
+            sequence,
+            game_time_unix_ms: 0,
+        }),
+        ..TelemetryStreamResponse::default()
+    });
+    let mock = MockServer::builder()
+        .frames(frames)
+        .interval(Duration::from_millis(2))
+        .end_stream()
+        .start()
+        .await;
+
+    let path = temp_path("sequence.bbrec");
+    let writer = Writer::create(&path, &Meta::new()).unwrap();
+    let (stats_tx, stats_rx) = watch::channel(RecordStats::default());
+    record(
+        RecordOptions {
+            addr: mock.addr().to_string(),
+            passphrase: None,
+            reconnect: false,
+        },
+        writer,
+        CancellationToken::new(),
+        stats_tx,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(stats_rx.borrow().sequence_resets, 1);
+    let rec = Recording::open(&path).unwrap();
+    let resets: Vec<_> = rec
+        .markers
+        .iter()
+        .filter(|m| m.kind == marker::SEQUENCE_RESET)
+        .collect();
+    assert_eq!(resets.len(), 1);
+    assert_eq!(resets[0].detail, "1080 then 4");
+    assert!(rec.markers.iter().all(|m| m.kind != marker::SEQUENCE_GAP));
+    std::fs::remove_file(&path).ok();
+}
+
+#[tokio::test]
 async fn a_wrong_passphrase_stops_the_recorder() {
     let mock = MockServer::builder()
         .frames(sample_frames(5))

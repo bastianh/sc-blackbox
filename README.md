@@ -14,7 +14,7 @@ Status: M0 spike. See [PLAN.md](PLAN.md).
 ## What works
 
 - **Record** every frame from the game as raw bytes, with receive times. Marks connects,
-  disconnects and sequence gaps. Snapshots the triggerable action list. Reconnects after a failure.
+  disconnects, stalls and sequence resets. Snapshots the triggerable action list. Reconnects after a failure.
 - **Replay** through `GameTelemetryService` on any address, with the passphrase check, the
   recorded action list, and a log of `TriggerGameAction` calls (logged only, never sent to a game).
   Play, pause, seek, step, speed and loop. All clients share one playhead.

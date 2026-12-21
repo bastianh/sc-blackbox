@@ -81,6 +81,8 @@ async fn open_recording(state: State<'_, AppState>, path: String) -> CmdResult<R
         markers: rec
             .markers
             .iter()
+            // bb 0.1.0 wrote a false sequence_gap for nearly every frame.
+            .filter(|m| m.kind != bb_format::marker::SEQUENCE_GAP)
             .map(|m| MarkerInfo {
                 t_us: m.t_us,
                 kind: m.kind.clone(),
@@ -266,7 +268,8 @@ struct RecorderStatus {
     frames: u64,
     bytes: u64,
     elapsed_us: u64,
-    sequence_gaps: u64,
+    stalls: u64,
+    sequence_resets: u64,
     disconnects: u64,
     last_sequence: u64,
     last_error: Option<String>,
@@ -291,7 +294,8 @@ async fn status(state: State<'_, AppState>) -> CmdResult<Status> {
             frames: s.frames,
             bytes: s.bytes,
             elapsed_us: s.elapsed_us,
-            sequence_gaps: s.sequence_gaps,
+            stalls: s.stalls,
+            sequence_resets: s.sequence_resets,
             disconnects: s.disconnects,
             last_sequence: s.last_sequence,
             last_error: s.last_error.clone(),

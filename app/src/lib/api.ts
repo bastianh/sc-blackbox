@@ -48,7 +48,8 @@ export interface RecorderStatus {
   frames: number;
   bytes: number;
   elapsed_us: number;
-  sequence_gaps: number;
+  stalls: number;
+  sequence_resets: number;
   disconnects: number;
   last_sequence: number;
   last_error: string | null;

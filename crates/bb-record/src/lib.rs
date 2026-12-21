@@ -3,7 +3,7 @@
 //! [`record`] dials the game, opens `TelemetryStream` with a pass-through codec and stores
 //! every frame's raw bytes with its receive time. It never uses `sc-telemetry-client::stream`,
 //! whose `watch` channel keeps only the newest frame. It marks connects, disconnects and
-//! sequence gaps, snapshots the triggerable action list, and reconnects after a failure unless
+//! stalls and sequence resets, snapshots the triggerable action list, and reconnects after a failure unless
 //! told not to. It never triggers a game action.
 
 use std::time::{Duration, Instant};
@@ -51,7 +51,10 @@ pub struct RecordStats {
     pub frames: u64,
     pub bytes: u64,
     pub elapsed_us: u64,
-    pub sequence_gaps: u64,
+    /// Waits longer than `marker::STALL_THRESHOLD_US` between two frames.
+    pub stalls: u64,
+    /// Times the sequence didn't rise.
+    pub sequence_resets: u64,
     pub disconnects: u64,
     pub last_sequence: u64,
     pub last_error: Option<String>,
@@ -217,6 +220,7 @@ async fn stream_once(
     });
 
     let mut last_sequence: Option<u64> = None;
+    let mut last_t_us: Option<u64> = None;
     loop {
         let message = tokio::select! {
             _ = stop.cancelled() => return Ended::Stopped,
@@ -229,19 +233,30 @@ async fn stream_once(
                 if !frame.decodes() {
                     marker(marker::UNDECODABLE, format!("{} bytes", frame.bytes.len()));
                 }
-                let mut gap = false;
+                // The sequence counts game frames, so it rises in steps of several. Only a
+                // sequence that doesn't rise is worth a marker.
+                let mut reset = false;
                 if frame.sequence != 0 {
                     if let Some(last) = last_sequence {
-                        if frame.sequence != last + 1 {
-                            gap = true;
+                        if frame.sequence <= last {
+                            reset = true;
                             marker(
-                                marker::SEQUENCE_GAP,
-                                format!("expected {}, got {}", last + 1, frame.sequence),
+                                marker::SEQUENCE_RESET,
+                                format!("{last} then {}", frame.sequence),
                             );
                         }
                     }
                     last_sequence = Some(frame.sequence);
                 }
+                let mut stall = false;
+                if let Some(last_t) = last_t_us {
+                    let wait = t_us.saturating_sub(last_t);
+                    if wait > marker::STALL_THRESHOLD_US {
+                        stall = true;
+                        marker(marker::STALL, format!("{} ms without a frame", wait / 1000));
+                    }
+                }
+                last_t_us = Some(t_us);
                 let len = frame.bytes.len() as u64;
                 let sequence = frame.sequence;
                 if tx.send(WriteOp::Frame(frame)).is_err() {
@@ -252,8 +267,11 @@ async fn stream_once(
                     s.bytes += len;
                     s.elapsed_us = t_us;
                     s.last_sequence = sequence;
-                    if gap {
-                        s.sequence_gaps += 1;
+                    if reset {
+                        s.sequence_resets += 1;
+                    }
+                    if stall {
+                        s.stalls += 1;
                     }
                 });
             }

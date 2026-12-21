@@ -62,8 +62,20 @@ pub mod marker {
     pub const DISCONNECTED: &str = "disconnected";
     /// The game rejected the passphrase.
     pub const UNAUTHENTICATED: &str = "unauthenticated";
-    /// `FrameHeader.sequence` skipped; the detail gives the expected and received values.
+    /// `FrameHeader.sequence` didn't rise: the game restarted its counter or frames came out of
+    /// order. The detail gives the previous and received values.
+    ///
+    /// The sequence counts the game's own frames (about 4 per telemetry frame at 75 FPS), so a
+    /// step larger than 1 is normal and not marked.
+    pub const SEQUENCE_RESET: &str = "sequence_reset";
+    /// More than [`STALL_THRESHOLD_US`] passed between two frames of one stream.
+    pub const STALL: &str = "stall";
+    /// Written by bb 0.1.0 for every sequence step other than +1. That was wrong: the sequence
+    /// counts game frames. Readers should ignore it.
     pub const SEQUENCE_GAP: &str = "sequence_gap";
+
+    /// A wait between frames longer than this is a [`STALL`]: five times the default interval.
+    pub const STALL_THRESHOLD_US: u64 = 250_000;
     /// A frame's bytes didn't decode with the pinned schema. The frame is kept.
     pub const UNDECODABLE: &str = "undecodable";
     /// A note from the user or a tool.

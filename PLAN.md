@@ -41,7 +41,7 @@ Game :2942 ──gRPC──► Recorder ──► .bbrec ◄──► Timeline /
 | Crate | Role |
 |---|---|
 | `bb-format` | `.bbrec` reader and writer, chunk index, metadata, SDK capture import and export. |
-| `bb-record` | Live capture: raw-byte stream loop, receive timestamps, sequence gaps, reconnect markers, action list snapshot. |
+| `bb-record` | Live capture: raw-byte stream loop, receive timestamps, stall and sequence-reset markers, reconnect markers, action list snapshot. |
 | `bb-replay` | Playback clock (play, pause, seek, speed, loop) shared by all clients, and the gRPC server. Later: fault injection, action emulation. |
 | `bb-cli` | Headless `record`, `play`, `info`, `import`, `export` for scripts and CI. |
 | `app/` | Tauri 2 shell and Svelte 5 frontend. |
@@ -68,14 +68,31 @@ WAL mode and one transaction per chunk, so a crash loses at most the last second
 - [x] `bb-replay`: shared playback clock and a raw-byte `GameTelemetryService` server with a passphrase check.
 - [x] `bb-cli`: `record`, `play`, `info`, `import`, `export`.
 - [x] Tauri 2 + Svelte 5 shell: open a recording, start the replay server, play, pause, seek, speed, loop, record.
-- [ ] Record a real session and check the official Telemetry Viewer against the replay server.
-- [ ] Measure frame size and compression on real data, and adjust the chunk size.
+- [x] Record a real session (2026-12-21, 45 s on foot, see findings below).
+- [x] Measure frame size and compression on real data. The one-second chunk size stays.
+- [ ] Check the official Telemetry Viewer against the replay server.
+- [ ] Record a session with a vehicle, weapons, quantum travel and debug info turned on.
+
+### Findings from the first real recording
+- **`FrameHeader.sequence` counts game frames, not stream frames.** It rose by 4 per frame on
+  median (about 76/s at 19 frames/s) and never went backwards. The SDK docs say "increases by 1
+  for each frame"; that isn't what the game does. The recorder now marks only a sequence that
+  doesn't rise (`sequence_reset`) and waits longer than 250 ms (`stall`). bb 0.1.0 wrote a
+  false `sequence_gap` marker for nearly every frame; readers ignore that kind.
+- **Cadence:** frames arrived every 51.9 ms on median (50.2–54.8), so about 19.3 frames/s, not 20.
+  `game_time_unix_ms` steps unevenly (14–77 ms) but tracks the receive clock over the session.
+- **Size:** about 307 bytes per frame on foot (actor and game only). zstd shrinks chunks 12x:
+  about 0.5 KiB/s, or 1.8 MiB per hour.
+- **Schema:** every frame re-encodes to its exact bytes, so this game build sends no fields that
+  schema v1 doesn't know.
 
 ### M1 record and play
 - Passphrase in the OS keychain.
 - Seek priming: the first frame after a seek or loop carries the last known contract details.
-- Header rewriting: continuous `sequence`, optional time shift of `game_time_unix_ms`,
-  `ends_at_unix_ms` and universe time to "now".
+- Header rewriting: `sequence` keeps rising across seek and loop (the game's never goes back,
+  so a client may read a drop as a game restart), in steps like the recording's. While paused,
+  repeat the frame with a rising sequence and game time, like a game where nothing changes.
+  Optional time shift of `game_time_unix_ms`, `ends_at_unix_ms` and universe time to "now".
 - Timing modes: as recorded, fixed interval, as fast as possible.
 - Timeline v1: lanes for sub-frame presence, game state and events, uPlot charts of pinned fields.
 - Frame inspector: raw tree, catalog-formatted values, diff against the previous frame.
