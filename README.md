@@ -1,5 +1,8 @@
 # sc-blackbox
 
+> [!IMPORTANT]
+> **Built with AI.** AI tools were used to develop this project.
+
 Record the telemetry stream of your own Star Citizen game client, then replay it through a
 stand-in for the game's telemetry service. Your telemetry app connects to the replay exactly as
 it connects to the game, so you can develop and test it without running the game.
@@ -10,6 +13,16 @@ Terms: free, non-commercial use only. Recordings contain your player data (name,
 balance); keep them to yourself unless you remove it.
 
 Status: M3 (bookmarks) done. See [PLAN.md](PLAN.md).
+
+## Screenshots
+
+A recording with its timeline, bookmarks, charts and frame inspector:
+
+![An open recording with timeline, bookmarks, charts and frame inspector](docs/screenshots/recording.png)
+
+Recording from the game and the replay server:
+
+![The start screen with the record card and the replay server](docs/screenshots/start.png)
 
 ## What works
 
