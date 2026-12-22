@@ -140,3 +140,9 @@ cargo test --workspace
 
 The tests run the recorder against the SDK's `MockServer` and the SDK client against the
 replay server.
+
+## Licence
+
+The code in this repository is under the [MIT licence](LICENSE). That doesn't cover the Star
+Citizen SDK it builds on: the SDK, and any build that contains it, stays under the SDK's
+Developer Terms (free, non-commercial use only).

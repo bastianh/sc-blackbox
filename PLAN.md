@@ -188,4 +188,4 @@ WAL mode and one transaction per chunk, so a crash loses at most the last second
 
 ## Open points
 - Final name. It must not look official (see the SDK's `TRADEMARKS.md`).
-- Licence for this repository's own code.
+

@@ -82,3 +82,4 @@ jobs:
             sc-blackbox/target/release/bundle/nsis/*.exe
             sc-blackbox/target/release/bb.exe
             sc-blackbox/sdk-licence/*
+            sc-blackbox/LICENSE

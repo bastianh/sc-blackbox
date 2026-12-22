@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+license.workspace = true
 description = "Headless record, replay, inspect and convert for .bbrec recordings."
 
 [[bin]]
