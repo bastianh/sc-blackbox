@@ -52,15 +52,6 @@ label = "{value}"
 color = "#56d4dd"
 
 [[rule]]
-name = "High G"
-field = "g_current"
-above = 6
-hysteresis = 1
-range = true
-min_duration = "300ms"
-color = "#f0b429"
-
-[[rule]]
 name = "Low health"
 field = "health"
 below = 30

@@ -17,10 +17,10 @@
 //! range = true
 //!
 //! [[rule]]
-//! name = "High G"
-//! field = "g_current"
-//! above = 6
-//! hysteresis = 1                  # true above 6, false again below 5
+//! name = "Low health"
+//! field = "health"
+//! below = 30
+//! hysteresis = 5                  # true below 30, false again above 35
 //! range = true
 //! min_duration = "300ms"
 //!
